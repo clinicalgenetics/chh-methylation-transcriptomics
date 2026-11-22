@@ -1,0 +1,256 @@
+---
+title: "01 · EPIC methylation: preprocessing and quality control"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+params:
+  idat_dir:    "data/idats/"
+  clinical:    "data/clinical.xlsx"
+  sample_info: "data/epic_sample_info.xlsx"
+  output_dir:  "results"
+  seed:        123
+---
+
+```{r setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here::here())
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 8, fig.height = 5, cache = FALSE)
+set.seed(params$seed)
+```
+
+# 1. Environment
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(data.table)
+  library(readxl)
+  library(dplyr)
+  library(ggplot2)
+  library(RnBeads)
+  library(RnBeads.hg38)
+  library(lumi)
+  library(ff)
+})
+source(here::here("R", "plotting_helpers.R"))
+```
+
+```{r rnbeads-options}
+rnb.options(assembly = "hg38")
+stopifnot(rnb.options()$normalization.method            == "scaling.internal")
+stopifnot(rnb.options()$normalization.background.method == "sesame.noobsb")
+
+rnb.options(
+  filtering.sex.chromosomes.removal = TRUE,
+  filtering.cross.reactive          = TRUE,
+  filtering.missing.value.quantile  = 0.1,
+  identifiers.column                = "sample_ID",
+  inference                         = FALSE,
+  disk.dump.big.matrices            = TRUE
+)
+
+# ff-backed matrices need an absolute temp path
+options(fftempdir = here::here(params$output_dir, "temp"))
+dir.create(getOption("fftempdir"), recursive = TRUE, showWarnings = FALSE)
+options(bitmapType = "cairo")
+```
+
+```{r create-dirs}
+invisible(lapply(c(params$output_dir,
+                   here::here(params$output_dir, "RnBeads_objects"),
+                   here::here(params$output_dir, "RnBeads_reports")),
+                 dir.create, recursive = TRUE, showWarnings = FALSE))
+
+# RnBeads log goes to a file, not into the rendered report
+logger.start(fname = here::here(params$output_dir, "RnBeads_reports", "rnbeads.log"))
+```
+
+# 2. Sample sheet
+
+```{r build-sample-sheet}
+arr  <- read_excel(params$sample_info) %>% filter(!if_all(everything(), is.na))
+clin <- read_excel(params$clinical)
+
+samplesheet <- arr %>%
+  transmute(
+    project_id,
+    sample_ID,
+    Sample_Name = sample_ID,
+    File_Name   = paste0(Sentrix_ID, "_", Sentrix_Position),
+    Group       = group,
+    Sex         = gender,
+    Organism    = "Human",
+    Tissue      = "Whole_blood",
+    Batch       = Sample_Plate,
+    Sentrix_ID,
+    Sentrix_Position
+  ) %>%
+  left_join(clin %>% dplyr::select(sample_ID, Age_at_sampling), by = "sample_ID")
+
+stopifnot(!any(is.na(samplesheet$File_Name)))
+
+# Technical replicates are retained here and removed after QC (section 6)
+dup_ids <- unique(samplesheet$sample_ID[duplicated(samplesheet$sample_ID)])
+cat("Arrays:", nrow(samplesheet), "| unique samples:", n_distinct(samplesheet$sample_ID),
+    "| samples with technical replicates:", length(dup_ids), "\n")
+cat("Missing age:", sum(is.na(samplesheet$Age_at_sampling)), "\n")
+
+ss_path <- file.path(dirname(params$sample_info), "epic_rnbeads_sample_sheet.csv")
+write.csv(samplesheet, ss_path, row.names = FALSE, quote = FALSE)
+```
+
+# 3. Import IDATs
+
+```{r import-idats}
+rnb_set <- rnb.execute.import(data.source = c(params$idat_dir, ss_path),
+                              data.type   = "infinium.idat.dir")
+
+n_probes_raw  <- nrow(meth(rnb_set))
+n_samples_raw <- ncol(meth(rnb_set))
+cat("Imported:", n_probes_raw, "probes x", n_samples_raw, "arrays\n")
+
+save.rnb.set(rnb_set, here::here(params$output_dir, "RnBeads_objects", "Raw"))
+```
+
+# 4. QC report
+
+```{r qc-report, results="hide"}
+rnb.run.qc(rnb.set = rnb_set,
+           dir.reports = here::here(params$output_dir, "RnBeads_reports", "QC"))
+```
+
+# 5. Normalisation and filtering
+
+```{r filter}
+result <- rnb.run.preprocessing(
+  rnb_set, dir.reports = here::here(params$output_dir, "RnBeads_reports", "Filtering"))
+rnb_set_filter <- result$rnb.set
+
+n_probes_filt  <- nrow(meth(rnb_set_filter))
+n_samples_filt <- ncol(meth(rnb_set_filter))
+
+save.rnb.set(rnb_set_filter, here::here(params$output_dir, "RnBeads_objects", "QC_Filter"))
+```
+
+```{r attrition}
+knitr::kable(data.frame(
+  Stage   = c("Raw", "After filtering"),
+  Probes  = c(n_probes_raw,  n_probes_filt),
+  Arrays  = c(n_samples_raw, n_samples_filt),
+  Removed_probes = c(NA, n_probes_raw  - n_probes_filt),
+  Removed_arrays = c(NA, n_samples_raw - n_samples_filt)))
+
+pheno_raw  <- pheno(rnb_set)
+pheno_filt <- pheno(rnb_set_filter)
+cat("Samples removed during filtering:",
+    length(setdiff(unique(pheno_raw$sample_ID), unique(pheno_filt$sample_ID))), "\n")
+```
+
+# 6. Remove technical replicates
+
+First array per sample_ID is kept.
+
+```{r remove-technical-replicates}
+n_dup <- sum(duplicated(pheno_filt$sample_ID))
+write.csv(pheno_filt %>% dplyr::filter(sample_ID %in% sample_ID[duplicated(sample_ID)]),
+          here::here(params$output_dir, "pheno_duplicated_samples.csv"), row.names = FALSE)
+
+pheno_filt <- pheno_filt[!duplicated(pheno_filt$sample_ID), ]
+stopifnot(!any(duplicated(pheno_filt$sample_ID)))
+cat("Replicate arrays removed:", n_dup, "| samples:", nrow(pheno_filt), "\n")
+```
+
+# 7. Beta and M-values
+
+```{r extract-values}
+betas_all <- as.data.frame(meth(rnb_set_filter, row.names = TRUE))
+all_ids   <- pheno(rnb_set_filter)$sample_ID
+colnames(betas_all) <- all_ids
+
+betas <- betas_all[, match(pheno_filt$sample_ID, all_ids), drop = FALSE]
+colnames(betas) <- pheno_filt$sample_ID
+m_values <- beta2m(betas)
+
+stopifnot(identical(colnames(betas),    pheno_filt$sample_ID),
+          identical(colnames(m_values), pheno_filt$sample_ID))
+cat("Final matrices:", nrow(betas), "probes x", ncol(betas), "samples\n")
+```
+
+```{r save-outputs}
+write.csv(pheno_filt, here::here(params$output_dir, "pheno_filter.csv"), row.names = FALSE)
+fwrite(betas,    here::here(params$output_dir, "betas_filter.csv"),           row.names = TRUE)
+fwrite(m_values, here::here(params$output_dir, "m_values_norm_filtered.csv"), row.names = TRUE)
+```
+
+# 8. Figure S1
+
+Analysed samples only (patients, siblings, unrelated controls).
+
+```{r figS1, fig.width=7.1, fig.height=6}
+grp_map  <- c("matched unrelated healthy control" = "Control",
+              "healthy sibling" = "Sibling", "patient" = "Patient")
+grp_cols <- c(Control = "#7F7F7F", Sibling = "#E08E0B", Patient = "#6A3D9A")
+
+ph <- pheno_filt %>%
+  as.data.frame() %>%
+  dplyr::filter(Group %in% names(grp_map)) %>%
+  dplyr::mutate(Group = factor(grp_map[Group], levels = names(grp_cols)))
+print(table(ph$Group))
+
+bet <- as.matrix(betas[, ph$sample_ID])
+stopifnot(identical(colnames(bet), ph$sample_ID))
+
+# (A) beta density, 100,000 random probes
+set.seed(params$seed)
+sub  <- bet[sample(nrow(bet), min(1e5, nrow(bet))), ]
+dens <- do.call(rbind, lapply(seq_len(ncol(sub)), function(j) {
+  dd <- stats::density(sub[, j], from = 0, to = 1, na.rm = TRUE, n = 256)
+  data.frame(sample_ID = colnames(sub)[j], x = dd$x, y = dd$y)
+})) %>% dplyr::left_join(ph[, c("sample_ID", "Group")], by = "sample_ID")
+
+pA <- ggplot(dens, aes(x, y, group = sample_ID, colour = Group)) +
+  geom_line(linewidth = 0.25, alpha = 0.6) +
+  scale_colour_manual(values = grp_cols, name = NULL) +
+  labs(x = expression(beta~"value"), y = "Density") +
+  theme_pub() + theme(legend.position = "top")
+
+# (B-D) PCA on M-values
+m <- log2(pmax(bet, 1e-6) / pmax(1 - bet, 1e-6))
+if (any(is.na(m))) m <- impute::impute.knn(m, rng.seed = params$seed)$data
+pca <- prcomp(t(m), scale. = TRUE)
+ve  <- round(100 * summary(pca)$importance[2, 1:2])
+pcs <- data.frame(sample_ID = rownames(pca$x), pca$x[, 1:2]) %>%
+  dplyr::left_join(ph, by = "sample_ID")
+
+pca_plot <- function(colour_var, cols = NULL, legend = "top") {
+  p <- ggplot(pcs, aes(PC1, PC2, colour = .data[[colour_var]])) +
+    geom_point(size = 1, alpha = 0.85) +
+    labs(x = paste0("PC1 (", ve[1], "%)"), y = paste0("PC2 (", ve[2], "%)")) +
+    theme_pub() + theme(legend.position = legend)
+  if (!is.null(cols)) p <- p + scale_colour_manual(values = cols, name = NULL)
+  p
+}
+pcs$Sentrix_ID <- factor(pcs$Sentrix_ID)
+panels <- list(
+  FigS1A_density     = pA,
+  FigS1B_pca_slide   = pca_plot("Sentrix_ID", legend = "none"),
+  FigS1C_pca_group   = pca_plot("Group", grp_cols),
+  FigS1D_pca_sex     = pca_plot("Sex", c(F = "#C9822B", M = "#1B4F72")))
+
+for (nm in names(panels)) {
+  print(panels[[nm]])
+  save_pub(panels[[nm]], here::here(params$output_dir, paste0(nm, ".pdf")),
+           width = 85, height = 70)
+}
+```
+
+# Session info
+
+```{r cleanup}
+unlink(getOption("fftempdir"), recursive = TRUE)   # temporary disk-backed matrices
+```
+
+```{r session-info}
+sessionInfo()
+```

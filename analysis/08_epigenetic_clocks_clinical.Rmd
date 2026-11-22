@@ -1,0 +1,354 @@
+---
+title: "08 · Epigenetic age acceleration and birth length"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: show
+params:
+  input_dir:   "results"
+  output_dir:  "results/Clocks_clinical"
+  objects_dir: "results/objects"
+  cellcomp:    "data/cell_type_estimates.csv"
+  clinical:    "data/clinical.xlsx"
+  seed:        123
+---
+
+```{r setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here::here())
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, cache = FALSE)
+set.seed(params$seed)
+```
+
+| Metric      | Definition |
+|-------------|------------|
+| IEAA        | Horvath skin & blood age ~ chronological age + 5 cell proportions, residual |
+| EEAA        | Chen et al. 2016: Hannum age blended with CpG-based naive CD8⁺, exhausted CD8⁺ T-cell and plasmablast estimates (`R/eeaa_chen.R`, from methylclock 1.99.4), ~ chronological age, residual |
+| PhenoAA     | PhenoAge ~ chronological age, residual (not cell-adjusted) |
+| HannumAA    | Hannum age ~ chronological age, residual (not cell-adjusted); Table S9 only |
+| DunedinPACE | rate; not residualised, age as covariate; β before filtering |
+
+Primary clocks: QC-filtered β; clock CpGs unavailable after QC are omitted from the weighted sum
+(methylCIPHER, `imputation = FALSE`). Sensitivity: all clock CpGs on the array, from the β values
+before filtering.
+
+Patients vs controls: Welch t-test. Patients vs siblings: kindreds with a patient and ≥ 1 sibling,
+linear mixed model with kindred random intercept. Birth length: patients, kindred random intercept.
+
+# 1. Environment
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(data.table)
+  library(dplyr)
+  library(tidyr)
+  library(stringr)
+  library(readxl)
+  library(janitor)
+  library(lmerTest)
+  library(methylCIPHER)
+  library(RnBeads)
+})
+dir.create(params$output_dir,  recursive = TRUE, showWarnings = FALSE)
+dir.create(params$objects_dir, recursive = TRUE, showWarnings = FALSE)
+cell_cols <- c("Bcell", "CD4T", "CD8T", "Mono", "NK")
+```
+
+# 2. Phenotype, cell composition and clinical data
+
+```{r load-pheno}
+pheno <- read.csv(file.path(params$input_dir, "pheno_filter.csv"), stringsAsFactors = FALSE)
+stopifnot(!any(duplicated(pheno$sample_ID)))
+
+# Replicate arrays in the cell-composition file averaged
+cellcomp_u <- read.csv(params$cellcomp, stringsAsFactors = FALSE) %>%
+  dplyr::group_by(Sample_Name) %>%
+  dplyr::summarise(dplyr::across(dplyr::all_of(cell_cols), ~ mean(.x, na.rm = TRUE)), .groups = "drop")
+```
+
+```{r load-clinical}
+na_strings <- c("no data", "NA", "N/A", "", "unknown")
+clin <- read_excel(params$clinical) %>%
+  janitor::clean_names() %>%
+  dplyr::mutate(dplyr::across(where(is.character),
+                              ~ dplyr::if_else(str_squish(.x) %in% na_strings, NA_character_, str_squish(.x)))) %>%
+  dplyr::mutate(
+    kindred = factor(dplyr::if_else(
+      is.na(kindred_number) | str_detect(kindred_number, regex("single", ignore_case = TRUE)),
+      paste0("solo_", sample_id), as.character(kindred_number))),
+    birth_length_sd = suppressWarnings(as.numeric(birth_length_sd))) %>%
+  dplyr::distinct(sample_id, .keep_all = TRUE)
+stopifnot(!any(duplicated(clin$sample_id)))
+cat("Patients with birth-length SD:", sum(!is.na(clin$birth_length_sd)), "\n")
+```
+
+# 3. Clocks
+
+Horvath, Hannum and PhenoAge: normalised, QC-filtered β matrix from notebook 01 (one array per sample).
+
+```{r load-betas}
+betas <- fread(file.path(params$input_dir, "betas_filter.csv"), data.table = FALSE)
+rownames(betas) <- betas$V1; betas$V1 <- NULL
+betas <- as.matrix(betas[, pheno$sample_ID])
+stopifnot(identical(colnames(betas), pheno$sample_ID))
+cat("Filtered betas:", nrow(betas), "probes x", ncol(betas), "samples\n")
+
+clock_cpgs <- list(Horvath2 = Horvath2_CpGs$ID, Hannum = Hannum_CpGs$Marker, PhenoAge = PhenoAge_CpGs$CpG)
+coverage <- function(mat, input) do.call(rbind, lapply(names(clock_cpgs), function(k) {
+  v <- unique(clock_cpgs[[k]])
+  data.frame(clock = k, input = input, n_clock = length(v), n_present = sum(v %in% rownames(mat)),
+             pct_present = round(100 * mean(v %in% rownames(mat)), 1))
+}))
+
+# Missing values at clock CpGs: replaced by the CpG mean (rowSums(na.rm = TRUE) would treat them as 0)
+fill_na <- function(mat) {
+  cp <- intersect(unique(unlist(clock_cpgs)), rownames(mat))
+  m  <- mat[cp, , drop = FALSE]
+  cat("Missing values at clock CpGs:", sum(is.na(m)), "\n")
+  if (anyNA(m)) { mu <- rowMeans(m, na.rm = TRUE); i <- which(is.na(m), arr.ind = TRUE); m[i] <- mu[i[, 1]] }
+  m
+}
+cov_tab   <- coverage(betas, "QC-filtered")
+betas_clk <- fill_na(betas)   # clock CpGs only; the full matrix is kept for EEAA
+```
+
+```{r compute-clocks}
+add_clock <- function(fun, colname, mat) {
+  out <- tryCatch(fun(t(mat), pheno), error = function(e) {
+    cat(colname, "failed:", conditionMessage(e), "\n"); NULL })
+  if (is.null(out)) return(NULL)
+  if (is.data.frame(out)) out[[grep(colname, names(out), ignore.case = TRUE)[1]]] else out
+}
+clock <- pheno
+clock$Horvath2 <- add_clock(calcHorvath2, "Horvath",  betas_clk)
+clock$Hannum   <- add_clock(calcHannum,   "Hannum",   betas_clk)
+clock$PhenoAge <- add_clock(calcPhenoAge, "PhenoAge", betas_clk)
+stopifnot(all(c("Horvath2", "Hannum", "PhenoAge") %in% names(clock)))
+rm(betas_clk)
+```
+
+EEAA (Chen et al. 2016): Hannum age blended with CpG-based estimates of naive CD8⁺ T cells,
+exhausted (CD28⁻CD45RA⁻) CD8⁺ T cells and plasmablasts, with fixed published weights
+(`R/eeaa_chen.R`, the `EEAA()` implementation of methylclock 1.99.4). The blended age is
+residualised on age below, like the other clocks. Missing estimator CpGs are reported.
+
+```{r eeaa}
+source("R/eeaa_chen.R")
+clock$EEAA_blend <- eeaa_blend(clock$Hannum, betas)
+```
+
+DunedinPACE requires ≥ 80% of its CpGs, which the filtered matrix does not provide; it is
+computed from the imported β values before filtering (first array per sample), using the
+package's own normalisation to its reference. The same matrix gives the all-CpG sensitivity clocks.
+
+```{r dunedinpace-betas}
+rm(betas); invisible(gc())   # filtered matrix no longer needed (EEAA done)
+rnb.options(disk.dump.big.matrices = FALSE)
+logger.start(fname = here::here(params$output_dir, "rnbeads_load.log"))
+raw_dir <- here::here(params$input_dir, "RnBeads_objects", "Raw_unzipped")
+dir.create(raw_dir, recursive = TRUE, showWarnings = FALSE)
+unzip(here::here(params$input_dir, "RnBeads_objects", "Raw.zip"), exdir = raw_dir, overwrite = TRUE)
+
+rnb_raw   <- load.rnb.set(raw_dir)
+betas_unf <- meth(rnb_raw, row.names = TRUE)
+betas_unf <- betas_unf[, match(pheno$sample_ID, pheno(rnb_raw)$sample_ID)]
+colnames(betas_unf) <- pheno$sample_ID
+rm(rnb_raw); invisible(gc())
+unlink(raw_dir, recursive = TRUE)   # remove the unzipped copy
+
+clock$DunedinPACE <- as.numeric(DunedinPACE::PACEProjector(betas_unf)$DunedinPACE)
+stopifnot(!all(is.na(clock$DunedinPACE)))
+
+# Sensitivity: all clock CpGs
+cov_tab   <- rbind(cov_tab, coverage(betas_unf, "before filtering"))
+betas_clk <- fill_na(betas_unf)
+clock$Horvath2_all   <- add_clock(calcHorvath2, "Horvath",  betas_clk)
+clock$Hannum_all     <- add_clock(calcHannum,   "Hannum",   betas_clk)
+clock$PhenoAge_all   <- add_clock(calcPhenoAge, "PhenoAge", betas_clk)
+clock$EEAA_blend_all <- eeaa_blend(clock$Hannum_all, betas_unf)
+rm(betas_clk, betas_unf); invisible(gc())
+
+knitr::kable(cov_tab)
+write.csv(cov_tab, file.path(params$output_dir, "clock_cpg_coverage.csv"), row.names = FALSE)
+write.csv(clock[, c("sample_ID", "Group", "Sex", "Age_at_sampling",
+                    "Horvath2", "Hannum", "PhenoAge", "EEAA_blend", "DunedinPACE",
+                    "Horvath2_all", "Hannum_all", "PhenoAge_all", "EEAA_blend_all")],
+          file.path(params$output_dir, "clock_estimates.csv"), row.names = FALSE)
+clock_df <- clock
+```
+
+# 4. Age acceleration
+
+Expected-age models fitted on patients + controls; siblings projected onto the same fit.
+
+```{r aa-build}
+aa <- clock_df %>%
+  dplyr::mutate(Group = dplyr::recode(Group, "matched unrelated healthy control" = "control",
+                                      "healthy sibling" = "sibling")) %>%
+  dplyr::filter(Group %in% c("control", "sibling", "patient")) %>%
+  dplyr::left_join(cellcomp_u, by = c("sample_ID" = "Sample_Name")) %>%
+  dplyr::left_join(dplyr::select(clin, sample_id, kindred, birth_length_sd),
+                   by = c("sample_ID" = "sample_id")) %>%
+  dplyr::mutate(Group = factor(Group, levels = c("control", "sibling", "patient"))) %>%
+  tidyr::drop_na(Age_at_sampling, dplyr::all_of(cell_cols))
+stopifnot(!any(duplicated(aa$sample_ID)))
+
+ref <- dplyr::filter(aa, Group %in% c("control", "patient"))
+resid_on <- function(y, x) aa[[y]] - predict(lm(reformulate(x, y), data = ref), newdata = aa)
+aa$IEAA     <- resid_on("Horvath2",   c("Age_at_sampling", cell_cols))
+aa$EEAA     <- resid_on("EEAA_blend", "Age_at_sampling")
+aa$PhenoAA  <- resid_on("PhenoAge",   "Age_at_sampling")
+aa$HannumAA <- resid_on("Hannum",     "Age_at_sampling")
+accel_metrics <- c("IEAA", "EEAA", "PhenoAA", "HannumAA")
+
+aa$IEAA_all     <- resid_on("Horvath2_all",   c("Age_at_sampling", cell_cols))
+aa$EEAA_all     <- resid_on("EEAA_blend_all", "Age_at_sampling")
+aa$PhenoAA_all  <- resid_on("PhenoAge_all",   "Age_at_sampling")
+aa$HannumAA_all <- resid_on("Hannum_all",     "Age_at_sampling")
+sens_metrics <- paste0(accel_metrics, "_all")
+print(table(aa$Group))
+
+fwrite(aa[, c("sample_ID", "Group", "Age_at_sampling", "Sex", accel_metrics, sens_metrics, "DunedinPACE")],
+       file.path(params$output_dir, "age_acceleration_metrics.csv"))
+```
+
+```{r matched-siblings}
+paired_kindreds <- aa %>%
+  dplyr::filter(Group %in% c("patient", "sibling")) %>%
+  dplyr::group_by(kindred) %>%
+  dplyr::summarise(ok = any(Group == "patient") & any(Group == "sibling"), .groups = "drop") %>%
+  dplyr::filter(ok) %>% dplyr::pull(kindred)
+
+aa_sib <- aa %>%
+  dplyr::filter(Group %in% c("patient", "sibling"), kindred %in% paired_kindreds) %>%
+  dplyr::mutate(Group = droplevels(factor(Group, levels = c("sibling", "patient"))))
+cat("Matched kindreds:", length(paired_kindreds), "\n"); print(table(aa_sib$Group))
+```
+
+```{r model-helpers}
+grab <- function(fit, pattern) {
+  co  <- summary(fit)$coefficients
+  row <- grep(pattern, rownames(co))
+  c(beta = unname(co[row, "Estimate"]), se = unname(co[row, "Std. Error"]),
+    p = unname(co[row, ncol(co)]))
+}
+# Kindred random intercept; lm if the kindred variance is estimated at zero
+fit_kin <- function(terms, metric, data) {
+  f <- lmerTest::lmer(reformulate(c(terms, "(1|kindred)"), metric), data = data)
+  if (lme4::isSingular(f)) list(fit = lm(reformulate(terms, metric), data = data), tag = "lm (kindred var ~ 0)")
+  else list(fit = f, tag = "lmer 1|kindred")
+}
+```
+
+# 5. Group comparisons (Figure 2A, Table S9)
+
+```{r aa-tests}
+group_tests <- function(metrics) {
+  aa_rows <- list(); sex_rows <- list()
+  for (metric in metrics) {
+    sub <- aa %>% dplyr::filter(Group %in% c("control", "patient")) %>%
+      dplyr::mutate(Group = droplevels(Group)) %>% tidyr::drop_na(dplyr::all_of(metric))
+    tt <- t.test(sub[[metric]] ~ sub$Group)
+    mn <- tapply(sub[[metric]], sub$Group, mean)
+    aa_rows[[length(aa_rows) + 1]] <- data.frame(
+      metric = metric, comparison = "patient_vs_control", n = nrow(sub),
+      estimate = unname(mn["patient"] - mn["control"]),
+      ci_lo = -tt$conf.int[2], ci_hi = -tt$conf.int[1], p = tt$p.value, test = "Welch t-test")
+
+    ps <- aa_sib %>% tidyr::drop_na(dplyr::all_of(metric), kindred)
+    r  <- fit_kin("Group", metric, ps)
+    b  <- grab(r$fit, "^Grouppatient")
+    ci <- tryCatch(confint(r$fit, parm = "Grouppatient", method = "Wald"),
+                   error = function(e) matrix(NA_real_, 1, 2))
+    aa_rows[[length(aa_rows) + 1]] <- data.frame(
+      metric = metric, comparison = "patient_vs_sibling", n = nrow(ps),
+      estimate = unname(b["beta"]), ci_lo = ci[1, 1], ci_hi = ci[1, 2], p = unname(b["p"]), test = r$tag)
+
+    bs <- grab(lm(reformulate(c("Group", "Sex"), metric), data = sub), "^Grouppatient")
+    sex_rows[[length(sex_rows) + 1]] <- data.frame(
+      metric = metric, comparison = "patient_vs_control", model = "lm: + sex", n = nrow(sub),
+      estimate = unname(bs["beta"]), se = unname(bs["se"]), p = unname(bs["p"]))
+    rs <- fit_kin(c("Group", "Sex"), metric, ps)
+    bss <- grab(rs$fit, "^Grouppatient")
+    sex_rows[[length(sex_rows) + 1]] <- data.frame(
+      metric = metric, comparison = "patient_vs_sibling", model = paste(rs$tag, "+ sex"), n = nrow(ps),
+      estimate = unname(bss["beta"]), se = unname(bss["se"]), p = unname(bss["p"]))
+  }
+  list(tests = do.call(rbind, aa_rows), sex = do.call(rbind, sex_rows))
+}
+main <- group_tests(accel_metrics)
+sens <- group_tests(sens_metrics)
+aa_stats  <- main$tests
+sex_stats <- main$sex
+knitr::kable(aa_stats, digits = 4)
+knitr::kable(sex_stats, digits = 4)
+knitr::kable(sens$tests, digits = 4, caption = "Sensitivity: all clock CpGs")
+write.csv(aa_stats,  file.path(params$output_dir, "age_acceleration_tests.csv"), row.names = FALSE)
+write.csv(sex_stats, file.path(params$output_dir, "age_acceleration_sex_adjusted.csv"), row.names = FALSE)
+write.csv(sens$tests, file.path(params$output_dir, "age_acceleration_tests_allCpGs.csv"), row.names = FALSE)
+```
+
+## DunedinPACE (Figure S7)
+
+```{r dunedinpace}
+sub <- aa %>% dplyr::filter(Group %in% c("control", "patient")) %>%
+  dplyr::mutate(Group = droplevels(Group)) %>% tidyr::drop_na(DunedinPACE)
+b_pc <- grab(lm(DunedinPACE ~ Group + Age_at_sampling + Sex, data = sub), "^Grouppatient")
+
+ps <- aa_sib %>% tidyr::drop_na(DunedinPACE, kindred)
+r  <- fit_kin(c("Group", "Age_at_sampling", "Sex"), "DunedinPACE", ps)
+b_ps <- grab(r$fit, "^Grouppatient")
+
+ad   <- dplyr::filter(sub, Age_at_sampling >= 18)
+b_ad <- grab(lm(DunedinPACE ~ Group + Age_at_sampling + Sex, data = ad), "^Grouppatient")
+
+pace_stats <- data.frame(
+  comparison = c("patient_vs_control", "patient_vs_sibling", "patient_vs_control_adults"),
+  n        = c(nrow(sub), nrow(ps), nrow(ad)),
+  estimate = c(b_pc["beta"], b_ps["beta"], b_ad["beta"]),
+  se       = c(b_pc["se"],   b_ps["se"],   b_ad["se"]),
+  p        = c(b_pc["p"],    b_ps["p"],    b_ad["p"]),
+  model    = c("lm: + age + sex", paste(r$tag, "+ age + sex"), "lm: + age + sex, age >= 18"))
+knitr::kable(pace_stats, digits = 4)
+write.csv(pace_stats, file.path(params$output_dir, "DunedinPACE_tests.csv"), row.names = FALSE)
+```
+
+## Horvath age vs chronological age (Figure S6)
+
+```{r calibration}
+aa %>% tidyr::drop_na(Horvath2) %>% dplyr::group_by(Group) %>%
+  dplyr::summarise(n = dplyr::n(), r = cor(Age_at_sampling, Horvath2), .groups = "drop")
+```
+
+# 6. Birth length (Figure 2B, Table S9)
+
+Patients with a recorded birth-length SD score. Exploratory; no correction for multiple testing.
+
+```{r birth-length}
+pat_aa <- dplyr::filter(aa, Group == "patient")
+bl_stats <- do.call(rbind, lapply(accel_metrics, function(metric) {
+  d  <- pat_aa %>% tidyr::drop_na(dplyr::all_of(metric), birth_length_sd, kindred)
+  r  <- fit_kin("birth_length_sd", metric, d)
+  b  <- grab(r$fit, "^birth_length_sd")
+  data.frame(metric = metric, n = nrow(d), n_kindreds = n_distinct(d$kindred),
+             beta = unname(b["beta"]), se = unname(b["se"]), p = unname(b["p"]), model = r$tag)
+}))
+knitr::kable(bl_stats, digits = 4)
+write.csv(bl_stats, file.path(params$output_dir, "birthlength_tests.csv"), row.names = FALSE)
+```
+
+# 7. Figure inputs
+
+```{r persist-figure-objects}
+saveRDS(list(clock = clock, aa = aa, aa_stats = aa_stats, pace_stats = pace_stats,
+             bl_stats = bl_stats, sens_stats = sens$tests,
+             cov_tab = cov_tab, params = params["seed"]),
+        file.path(params$objects_dir, "clocks_figure_inputs.rds"))
+```
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```

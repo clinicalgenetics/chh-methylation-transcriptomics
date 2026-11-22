@@ -1,0 +1,505 @@
+---
+title: "10 · Supplementary tables (Additional file 2)"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    code_folding: show
+params:
+  results_dir:  "results"
+  out_dir:      "results/supplementary"
+  out_file:     "Additional_file_2.xlsx"
+  fdr_thr:      0.05
+  dbeta_thr:    0.02
+  dmr_hmfdr:    0.05
+  dmr_min_cpgs: 4
+  de_all_genes: false   # true: all tested genes in Tables S14 and S17, not only FDR < 0.05
+---
+
+```{r setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here::here())
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+Builds Additional file 2 from the outputs of notebooks 02–09: one sheet per table (Table S1 to
+Table S21), each with a title row, a note row and one or more blocks with a header row.
+Run after `09_figures.Rmd`.
+
+# 1. Environment and helpers
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(data.table)
+  library(dplyr)
+  library(tidyr)
+  library(openxlsx)
+  library(AnnotationDbi)
+  library(org.Hs.eg.db)
+})
+dir.create(params$out_dir, recursive = TRUE, showWarnings = FALSE)
+res <- function(...) {
+  f <- file.path(params$results_dir, ...)
+  if (!file.exists(f)) stop("Missing input: ", f, call. = FALSE)
+  fread(f, data.table = FALSE)
+}
+```
+
+```{r helpers}
+# Gene annotation fields: unique entries, ";"-separated
+uniq_field <- function(x) vapply(strsplit(ifelse(is.na(x), "", x), ";"), function(v) {
+  v <- unique(trimws(v)); paste(v[v != ""], collapse = ";") }, character(1))
+island <- function(x) ifelse(is.na(x) | x == "", "OpenSea", x)
+yn     <- function(x) ifelse(x, "Yes", "No")
+comparison_label <- c(patient_vs_control = "Patients vs controls",
+                      patient_vs_sibling = "Patients vs siblings",
+                      patient_vs_control_adults = "Patients vs controls, age >= 18")
+model_label <- function(x) dplyr::case_when(
+  grepl("^lmer", x)     ~ sub("lmer 1\\|kindred", "Linear mixed model, kindred random intercept", x),
+  grepl("^lm \\(", x)   ~ sub("^lm \\(kindred var ~ 0\\)", "Linear model (kindred variance estimated at zero)", x),
+  grepl("^lm: ", x)     ~ sub("^lm: ", "Linear model ", x),
+  TRUE ~ x)
+
+# Entrez IDs in a leading-edge field -> gene symbols
+entrez_to_symbol <- function(x) {
+  ids <- unique(unlist(strsplit(x, "/")))
+  ids <- ids[grepl("^[0-9]+$", ids)]
+  if (!length(ids)) return(x)
+  map <- AnnotationDbi::mapIds(org.Hs.eg.db, ids, "SYMBOL", "ENTREZID", multiVals = "first")
+  vapply(strsplit(x, "/"), function(v) {
+    s <- ifelse(v %in% names(map) & !is.na(map[v]), map[v], v); paste(s, collapse = "/") },
+    character(1))
+}
+
+# clusterProfiler GSEA result -> table (significant sets)
+gsea_table <- function(df, label = NULL) {
+  df <- df %>% dplyr::filter(p.adjust < params$fdr_thr) %>% dplyr::arrange(p.adjust)
+  out <- data.frame(ID = df$ID, Description = df$Description, `Set size` = df$setSize,
+                    NES = df$NES, P = df$pvalue, FDR = df$p.adjust,
+                    `Leading-edge genes` = entrez_to_symbol(df$core_enrichment),
+                    check.names = FALSE)
+  if (!is.null(label)) out <- cbind(`Cell type` = label, out)
+  out
+}
+
+# DESeq2 result -> table
+de_table <- function(df, label = NULL) {
+  if (!params$de_all_genes) df <- dplyr::filter(df, !is.na(padj), padj < params$fdr_thr)
+  df <- dplyr::arrange(df, pvalue)
+  out <- data.frame(`Ensembl ID` = df$gene_id_noversion, Gene = df$symbol,
+                    `Base mean` = df$baseMean, log2FC = df$log2FoldChange, `log2FC SE` = df$lfcSE,
+                    P = df$pvalue, FDR = df$padj, check.names = FALSE)
+  if (!is.null(label)) out <- cbind(Analysis = label, out)
+  out
+}
+```
+
+```{r workbook-helpers}
+wb <- createWorkbook()
+modifyBaseFont(wb, fontSize = 10, fontName = "Arial")
+st_title <- createStyle(textDecoration = "bold", fontSize = 11)
+st_note  <- createStyle(textDecoration = "italic", fontColour = "#555555", wrapText = FALSE)
+st_block <- createStyle(textDecoration = "bold")
+st_head  <- createStyle(textDecoration = "bold", border = "bottom", fgFill = "#EDEDED")
+st_sci   <- createStyle(numFmt = "0.00E+00")
+st_3     <- createStyle(numFmt = "0.000")
+st_2     <- createStyle(numFmt = "0.00")
+
+new_sheet <- function(sheet, title, note = NULL) {
+  addWorksheet(wb, sheet)
+  writeData(wb, sheet, title, startRow = 1); addStyle(wb, sheet, st_title, rows = 1, cols = 1)
+  if (!is.null(note)) { writeData(wb, sheet, note, startRow = 2); addStyle(wb, sheet, st_note, rows = 2, cols = 1) }
+  4L
+}
+
+# Writes one block (optional heading + header + rows); returns the next free row
+add_block <- function(sheet, row, df, heading = NULL) {
+  if (!is.null(heading)) {
+    writeData(wb, sheet, heading, startRow = row); addStyle(wb, sheet, st_block, rows = row, cols = 1)
+    row <- row + 1L
+  }
+  if (!nrow(df)) {
+    writeData(wb, sheet, "None", startRow = row); return(row + 2L)
+  }
+  writeData(wb, sheet, df, startRow = row, headerStyle = st_head)
+  w <- vapply(seq_along(df), function(j) {
+    v <- df[[j]]; v <- if (is.numeric(v)) formatC(v, digits = 3, format = "g") else as.character(v)
+    min(60, max(nchar(names(df)[j]), nchar(v), na.rm = TRUE) + 2)
+  }, numeric(1))
+  old <- colw[[sheet]]; if (is.null(old)) old <- numeric(0)
+  colw[[sheet]] <<- pmax(c(old, rep(0, max(0, length(w) - length(old)))),
+                         c(w, rep(0, max(0, length(old) - length(w)))))
+  rows <- seq_len(nrow(df)) + row
+  for (j in seq_along(df)) {
+    nm <- names(df)[j]
+    st <- if (grepl("^(P|FDR|HMFDR|Stouffer|Fisher)\\b|P \\(|FDR \\(|^Q$|adjusted P", nm)) st_sci
+          else if (grepl("beta|Δβ|log2FC|Estimate|CI|SE$|Slope|Mean|Max", nm)) st_3
+          else if (grepl("^NES|Odds ratio|Z-score|Base mean", nm)) st_2 else NULL
+    if (!is.null(st) && is.numeric(df[[j]])) addStyle(wb, sheet, st, rows = rows, cols = j, gridExpand = TRUE)
+  }
+  row + nrow(df) + 2L
+}
+colw <- list()   # column widths from headers and values (title and note rows excluded)
+widths <- function(sheet, n = NULL) {
+  w <- pmax(colw[[sheet]], 8)
+  setColWidths(wb, sheet, cols = seq_along(w), widths = w)
+}
+```
+
+# 2. Tables
+
+## Table S1. Samples in the transcriptomic studies
+
+Compiled separately; the sheet holds the title only.
+
+```{r S1}
+invisible(new_sheet("Table S1", "Table S1. Samples in the transcriptomic studies."))
+```
+
+## Table S2. Software and package versions
+
+```{r S2}
+pkgs <- c("RnBeads", "RnBeads.hg38", "minfi", "IlluminaHumanMethylationEPICanno.ilm10b4.hg19",
+          "limma", "bacon", "missMethyl", "methylGSA", "DMRcate", "rtracklayer",
+          "methylCIPHER", "DunedinPACE", "lme4", "lmerTest", "nlme",
+          "DESeq2", "clusterProfiler", "ReactomePA", "msigdbr", "org.Hs.eg.db", "fgsea",
+          "data.table", "dplyr", "tidyr", "ggplot2", "patchwork", "ggrepel", "ragg",
+          "openxlsx", "here", "knitr", "rmarkdown")
+pkg_source <- function(p) {
+  d <- utils::packageDescription(p)
+  if (!is.null(d$RemoteType) && d$RemoteType == "github") sprintf("GitHub (%s/%s@%s)", d$RemoteUsername, d$RemoteRepo, substr(d$RemoteSha, 1, 7))
+  else if (!is.null(d$biocViews) || grepl("^Bioconductor", d$Repository %||% "")) "Bioconductor"
+  else if (!is.null(d$Repository)) d$Repository else "other"
+}
+sw <- data.frame(Software = c("R", pkgs),
+                 Version = c(paste(R.version$major, R.version$minor, sep = "."),
+                             vapply(pkgs, function(p) tryCatch(as.character(packageVersion(p)),
+                                                               error = function(e) NA_character_), "")),
+                 Source = c("CRAN", vapply(pkgs, function(p) tryCatch(pkg_source(p),
+                                                                    error = function(e) NA_character_), "")))
+ext <- data.frame(Software = c("featureCounts (Subread)", "eFORGE", "GENCODE annotation",
+                               "UCSC liftOver chain", "methylclock EEAA() (in R/eeaa_chen.R)"),
+                  Version = c("2.1.1", "2.0", "v44lift37", "hg19ToHg38", "1.99.4 (commit 665c17d)"),
+                  Source = c("https://subread.sourceforge.net", "https://eforge.altiusinstitute.org",
+                             "https://www.gencodegenes.org", "https://hgdownload.soe.ucsc.edu",
+                             "https://github.com/isglobal-brge/methylclock"))
+s <- "Table S2"
+r <- new_sheet(s, "Table S2. Software and package versions.",
+               "R packages as installed when the tables were built; the session information of each notebook is in the repository.")
+r <- add_block(s, r, sw, heading = "R and R packages")
+r <- add_block(s, r, ext, heading = "Other software and resources")
+widths(s, 3)
+```
+
+## Tables S3–S4. Differentially methylated positions
+
+```{r S3-S4}
+dmp_table <- function(d, fdr_col, p_col, contrast) {
+  id <- if ("IlmnID" %in% names(d)) d$IlmnID else d$V1
+  d <- d %>% dplyr::mutate(id = id) %>% dplyr::filter(.data[[fdr_col]] < params$fdr_thr) %>%
+    dplyr::arrange(.data[[p_col]])
+  out <- data.frame(CpG = d$id, Chromosome = d$Chromosome, `Position (hg38)` = d$Position,
+                    Gene = uniq_field(d$Gene_Illumina_anno), `Gene feature` = uniq_field(d$Feature_anno),
+                    `CpG-island context` = island(d$Island_anno),
+                    Direction = ifelse(d$beta.difference > 0, "Hyper", "Hypo"),
+                    x = d$beta.difference, P = d[[p_col]], FDR = d[[fdr_col]],
+                    `|Δβ| >= 0.02` = yn(abs(d$beta.difference) >= params$dbeta_thr),
+                    check.names = FALSE)
+  names(out)[names(out) == "x"] <- sprintf("Δβ (patient − %s)", contrast)
+  out
+}
+s3 <- dmp_table(res("DMA_cases_controls", "DMP_patientVScontrols_BACON_anno.csv"),
+                "adj.P.Val.bacon", "P.Value.bacon", "control")
+names(s3)[names(s3) %in% c("P", "FDR")] <- c("P (BACON)", "FDR (BACON)")
+s <- "Table S3"
+r <- new_sheet(s, "Table S3. Case–control DMPs (FDR < 0.05).",
+               sprintf("67 patients vs 56 unrelated controls; limma on M-values adjusted for sex, age, array and five cell proportions, BACON-calibrated. %d CpGs at FDR < 0.05, %d with |Δβ| >= 0.02.",
+                       nrow(s3), sum(s3$`|Δβ| >= 0.02` == "Yes")))
+add_block(s, r, s3); widths(s, ncol(s3))
+
+s4 <- dmp_table(res("DMA_cases_siblings", "DMP_patientVSsiblings_anno.csv"),
+                "adj.P.Val", "P.Value", "sibling")
+s <- "Table S4"
+r <- new_sheet(s, "Table S4. Case–sibling DMPs (FDR < 0.05).",
+               sprintf("33 patients vs 47 siblings from 26 kindreds; same covariates, kindred modelled with duplicateCorrelation; not calibrated. %d CpGs at FDR < 0.05, %d with |Δβ| >= 0.02.",
+                       nrow(s4), sum(s4$`|Δβ| >= 0.02` == "Yes")))
+add_block(s, r, s4); widths(s, ncol(s4))
+```
+
+## Tables S5–S6. Gene sets significant in both contrasts
+
+```{r S5-S6}
+both_table <- function(both, cc) {
+  if (!"Description" %in% names(both)) both$Description <- both$ID
+  data.frame(ID = both$ID, Description = both$Description,
+             `Gene set size` = cc$Size[match(both$ID, cc$ID)],
+             `NES vs controls` = both$NES_cc, `FDR vs controls` = both$padj_cc,
+             `NES vs siblings` = both$NES_sib, `FDR vs siblings` = both$padj_sib,
+             check.names = FALSE) %>% dplyr::arrange(`FDR vs controls`)
+}
+note56 <- "methylRRA (methylGSA) on CpG P values: BACON-calibrated (case–control) and uncalibrated (case–sibling). NES is unsigned."
+s5 <- both_table(res("concordance_CC_vs_Sib", "methylGSA_GO_significant_both_contrasts.csv"),
+                 res("DMA_cases_controls", "methylGSA_GO_casecontrol.csv"))
+s <- "Table S5"
+r <- new_sheet(s, "Table S5. Gene Ontology terms significant in both contrasts.",
+               paste(sprintf("%d terms with FDR < 0.05 in both contrasts.", nrow(s5)), note56))
+add_block(s, r, s5); widths(s, ncol(s5))
+
+s6 <- both_table(res("concordance_CC_vs_Sib", "methylGSA_Hallmark_significant_both_contrasts.csv"),
+                 res("DMA_cases_controls", "methylGSA_Hallmark_casecontrol.csv"))
+s6$Description <- NULL
+s <- "Table S6"
+r <- new_sheet(s, "Table S6. MSigDB Hallmark sets significant in both contrasts.",
+               paste(sprintf("%d sets with FDR < 0.05 in both contrasts.", nrow(s6)), note56))
+add_block(s, r, s6); widths(s, ncol(s6))
+```
+
+## Table S7. Promoter-level methylation, case–control contrast
+
+```{r S7}
+pr <- res("DMA_cases_controls", "DMProm_patientVScontrols_BACON_anno.csv") %>%
+  dplyr::filter(adj.P.Val.bacon < params$fdr_thr) %>% dplyr::arrange(P.Value.bacon)
+s7a <- data.frame(`Ensembl ID` = pr$V1, Gene = pr$gene,
+                  Direction = ifelse(pr$beta.difference > 0, "Hyper", "Hypo"),
+                  `Δβ (patient − control)` = pr$beta.difference,
+                  `P (BACON)` = pr$P.Value.bacon, `FDR (BACON)` = pr$adj.P.Val.bacon,
+                  `|Δβ| >= 0.02` = yn(abs(pr$beta.difference) >= params$dbeta_thr), check.names = FALSE)
+s7b <- dplyr::bind_rows(
+  cbind(Collection = "GO", gsea_table(res("DMA_cases_controls", "GSEA_GO_promoters_BACON.csv"))),
+  cbind(Collection = "Hallmark", gsea_table(res("DMA_cases_controls", "GSEA_Hallmark_promoters_BACON.csv"))))
+s7b$`Leading-edge genes` <- NULL
+s <- "Table S7"
+r <- new_sheet(s, "Table S7. Promoter-level methylation, case–control contrast.",
+               "RnBeads promoter regions; limma with the CpG-level design, BACON-calibrated. GSEA ranked by signed BACON t; positive NES = promoter hypermethylation in patients.")
+r <- add_block(s, r, s7a, heading = sprintf("A. Differentially methylated promoters (FDR < 0.05; n = %d)", nrow(s7a)))
+r <- add_block(s, r, s7b, heading = "B. Gene set enrichment of promoter methylation (FDR < 0.05)")
+widths(s, max(ncol(s7a), ncol(s7b)))
+```
+
+## Table S8. Differentially methylated regions
+
+```{r S8}
+# liftOver keeps the region metadata, so the hg38 files carry each metadata column twice
+dmr_table <- function(d) d[, !duplicated(names(d))] %>%
+  dplyr::filter(HMFDR < params$dmr_hmfdr, no.cpgs >= params$dmr_min_cpgs,
+                abs(meandiff) >= params$dbeta_thr) %>%
+  dplyr::arrange(HMFDR) %>%
+  dplyr::transmute(Chromosome = seqnames, `Start (hg38)` = start, `End (hg38)` = end,
+                   `Width (bp)` = width, CpGs = no.cpgs, HMFDR, Stouffer, Fisher,
+                   `Max Δβ` = maxdiff, `Mean Δβ` = meandiff,
+                   Direction = ifelse(meandiff > 0, "Hyper", "Hypo"),
+                   `Overlapping genes` = overlapping_genes)
+d_cc  <- dmr_table(res("DMA_cases_controls", "DMR_CASESVSCONTROLS_hg38.csv"))
+d_sib <- dmr_table(res("DMA_cases_siblings", "DMR_CASESVSSIBLINGS_hg38.csv"))
+s <- "Table S8"
+r <- new_sheet(s, "Table S8. Differentially methylated regions.",
+               "DMRcate (lambda = 1000, C = 2) on hg19, lifted over to hg38. Filters: HMFDR < 0.05, >= 4 CpGs, |mean Δβ| >= 0.02. Case–control regions use BACON-calibrated statistics.")
+r <- add_block(s, r, d_cc,  heading = sprintf("A. Patients vs unrelated controls (n = %d)", nrow(d_cc)))
+r <- add_block(s, r, d_sib, heading = sprintf("B. Patients vs siblings (n = %d)", nrow(d_sib)))
+widths(s, ncol(d_cc))
+```
+
+## Table S9. Epigenetic age acceleration
+
+```{r S9}
+fmt_tests <- function(d) d %>% dplyr::transmute(
+  Measure = metric, Comparison = unname(comparison_label[comparison]), n,
+  `Estimate (years)` = estimate, `95% CI lower` = ci_lo, `95% CI upper` = ci_hi, P,
+  Test = model_label(test))
+aa   <- res("Clocks_clinical", "age_acceleration_tests.csv")          %>% dplyr::rename(P = p)
+sens <- res("Clocks_clinical", "age_acceleration_tests_allCpGs.csv")  %>% dplyr::rename(P = p) %>%
+  dplyr::mutate(metric = sub("_all$", "", metric))
+sexa <- res("Clocks_clinical", "age_acceleration_sex_adjusted.csv") %>%
+  dplyr::transmute(Measure = metric, Comparison = unname(comparison_label[comparison]), n,
+                   `Estimate (years)` = estimate, SE = se, P = p, Model = model_label(model))
+pace <- res("Clocks_clinical", "DunedinPACE_tests.csv") %>%
+  dplyr::transmute(Comparison = unname(comparison_label[comparison]), n,
+                   `Estimate (years per year)` = estimate, SE = se, P = p, Model = model_label(model))
+bl   <- res("Clocks_clinical", "birthlength_tests.csv") %>%
+  dplyr::transmute(Measure = metric, `Patients (n)` = n, Kindreds = n_kindreds,
+                   `Slope (years per SD)` = beta, SE = se, P = p, Model = model_label(model))
+cov  <- res("Clocks_clinical", "clock_cpg_coverage.csv") %>%
+  dplyr::transmute(Clock = dplyr::recode(clock, Horvath2 = "Horvath skin & blood"),
+                   Input = input, `Clock CpGs` = n_clock, `CpGs available` = n_present,
+                   `% available` = pct_present)
+s <- "Table S9"
+r <- new_sheet(s, "Table S9. Epigenetic age acceleration.",
+               "IEAA: Horvath skin & blood age adjusted for age and five cell proportions. EEAA: Chen et al. (methylclock). PhenoAA and HannumAA: residual on age, not cell-adjusted. Exploratory; not corrected for multiple testing.")
+r <- add_block(s, r, fmt_tests(aa),   heading = "A. Group comparisons (QC-filtered β)")
+r <- add_block(s, r, sexa,            heading = "B. Adjusted for sex")
+r <- add_block(s, r, fmt_tests(sens), heading = "C. Sensitivity: all clock CpGs on the array (β before probe filtering)")
+r <- add_block(s, r, pace,            heading = "D. DunedinPACE")
+r <- add_block(s, r, bl,              heading = "E. Association with birth-length SD score (patients)")
+r <- add_block(s, r, cov,             heading = "F. Clock CpG coverage")
+widths(s, 8)
+```
+
+## Table S10. CpG-island context of DMPs
+
+```{r S10}
+s10 <- res("figures", "TableS10_cpg_context_enrichment.csv") %>%
+  dplyr::transmute(Contrast = ifelse(contrast == "vs controls", "Patients vs controls", "Patients vs siblings"),
+                   Direction = ifelse(direction == "Hyper", "Hypermethylated", "Hypomethylated"),
+                   `CpG-island context` = dplyr::recode(isl, island = "Island", shore = "Shore",
+                                                        shelf = "Shelf", opensea = "Open sea"),
+                   `DMPs (n)` = n_dmp, `Odds ratio` = OR, `95% CI lower` = lo, `95% CI upper` = hi, P = p)
+s <- "Table S10"
+r <- new_sheet(s, "Table S10. CpG-island context of DMPs.",
+               "DMPs (FDR < 0.05, |Δβ| >= 0.02) of one direction vs all other analysed probes; Fisher's exact test.")
+add_block(s, r, s10); widths(s, ncol(s10))
+```
+
+## Tables S11–S13. eFORGE
+
+```{r S11-S13}
+eforge_table <- function(f) {
+  d <- res("eforge", f)
+  n_probe <- vapply(strsplit(ifelse(is.na(d$Probe), "", d$Probe), ","), function(v) sum(v != ""), integer(1))
+  data.frame(Accession = d$Accession, `Reference epigenome` = sub("^E[0-9]+ ", "", d$Cell),
+             Tissue = d$Tissue, `Z-score` = d$Zscore, P = d$Pvalue, Q = d$Qvalue,
+             `Probes overlapping DHS (n)` = n_probe, check.names = FALSE) %>%
+    dplyr::arrange(dplyr::desc(`Z-score`))
+}
+ef_note <- "eFORGE v2.0, consolidated Roadmap Epigenomics DHS; top 1,000 case–control DMPs per direction; background matched for gene and CpG-island relationship; 1,000 repetitions; Benjamini–Yekutieli Q."
+for (x in list(c("Table S11", "eforge_hyper.850k.erc2-DHS.chart", "hypermethylated"),
+               c("Table S12", "eforge_hypo.850k.erc2-DHS.chart",  "hypomethylated"))) {
+  d <- eforge_table(x[2])
+  r <- new_sheet(x[1], sprintf("%s. eFORGE results, %s DMPs.", x[1], x[3]), ef_note)
+  add_block(x[1], r, d); widths(x[1], ncol(d))
+}
+
+thy <- res("figures", "TableS13_fetal_thymus_probes.csv")
+cc  <- res("DMA_cases_controls", "DMP_patientVScontrols_BACON_anno.csv")
+m   <- match(thy$Probe, cc$IlmnID)
+s13 <- data.frame(CpG = thy$Probe, Chromosome = cc$Chromosome[m], `Position (hg38)` = cc$Position[m],
+                  Gene = uniq_field(cc$Gene_Illumina_anno[m]), `CpG-island context` = island(cc$Island_anno[m]),
+                  `Δβ (patient − control)` = cc$beta.difference[m], `FDR (BACON)` = cc$adj.P.Val.bacon[m],
+                  `Overlaps peripheral-blood T-cell DHS` = ifelse(thy$Overlaps_PB_Tcell_DHS == "Y", "Yes", "No"),
+                  `Overlaps any circulating blood reference` = ifelse(thy$Overlaps_any_circulating_ref == "Y", "Yes", "No"),
+                  check.names = FALSE)
+s <- "Table S13"
+r <- new_sheet(s, "Table S13. Hypermethylated DMPs in fetal-thymus regulatory regions.",
+               sprintf("%d probes; %d not in peripheral-blood T-cell DHS; %d not in any circulating reference (peripheral- or cord-blood T cells, B cells, NK cells, monocytes, HSC).",
+                       nrow(s13), sum(s13$`Overlaps peripheral-blood T-cell DHS` == "No"),
+                       sum(s13$`Overlaps any circulating blood reference` == "No")))
+add_block(s, r, s13); widths(s, ncol(s13))
+```
+
+## Tables S14–S16. Sorted blood cells
+
+```{r S14-S16}
+sumb <- res("deseq2_bloodcells", "analysis_summary.csv") %>%
+  dplyr::transmute(Analysis = sub("_sensitivity", ", flagged wells excluded", analysis),
+                   `Samples (n)` = n_samples, `Genes tested` = genes_tested,
+                   `Up (FDR < 0.05)` = DE_up, `Down (FDR < 0.05)` = DE_down)
+s <- "Table S14"
+r <- new_sheet(s, "Table S14. Differential expression in sorted blood cells.",
+               sprintf("DESeq2 (~ group), four patients vs four controls per cell type; genes with >= 10 counts in >= 3 samples. No CD4+ wells were flagged, so the CD4+ sensitivity analysis equals the primary one (summary only). %s",
+                       if (params$de_all_genes) "All tested genes." else "Genes with FDR < 0.05."))
+r <- add_block(s, r, sumb, heading = "Summary")
+for (x in list(c("CD8", "CD8+ T cells"), c("CD4", "CD4+ T cells"), c("CD14", "CD14+ monocytes"),
+               c("CD8_sensitivity", "CD8+ T cells, flagged wells excluded"))) {
+  r <- add_block(s, r, de_table(res("deseq2_bloodcells", sprintf("DESeq2_RHH3_%s_annotated.csv", x[1]))),
+                 heading = x[2])
+}
+widths(s, 8)
+
+for (x in list(c("Table S15", "GO_BP", "GO biological process GSEA, sorted T cells."),
+               c("Table S16", "Hallmark", "Hallmark GSEA, sorted T cells."))) {
+  d <- dplyr::bind_rows(lapply(c("CD8", "CD4"), function(ct)
+    gsea_table(res("deseq2_bloodcells", sprintf("GSEA_%s_%s.csv", x[2], ct)), paste0(ct, "+"))))
+  r <- new_sheet(x[1], paste(x[1], x[3], sep = ". "),
+                 "Ranked by sign(log2FC) × −log10(P); positive NES = higher expression in patients. Sets with FDR < 0.05.")
+  add_block(x[1], r, d); widths(x[1], ncol(d) - 1)
+}
+```
+
+## Tables S17–S19. Fibroblasts
+
+```{r S17-S19}
+fd <- function(f) res("rnaseq_fib_output", f)
+rep_tab <- fd("replication_vs_Vakkilainen_S4.csv") %>%
+  dplyr::transmute(`Gene (published)` = orig_symbol, `Entrez ID` = entrez_geneID,
+                   `Published direction` = orig_dir, `Detected` = yn(detected),
+                   log2FC = log2FoldChange, P = pvalue, FDR = padj,
+                   `Re-analysis direction` = reanalysis_dir, Concordant = yn(concordant),
+                   `FDR < 0.05` = yn(sig_reanalysis))
+s <- "Table S17"
+r <- new_sheet(s, "Table S17. Fibroblast differential expression.",
+               sprintf("DESeq2 (~ group), five patients vs five controls. %s",
+                       if (params$de_all_genes) "All tested genes." else "Genes with FDR < 0.05."))
+r <- add_block(s, r, de_table(fd("DESeq2_welllevel_PRIMARY_annotated.csv")),
+               heading = "A. Primary model: QC-passed wells (n = 36)")
+r <- add_block(s, r, de_table(fd("DESeq2_aggregated_annotated.csv")),
+               heading = "B. Sensitivity: counts summed per individual")
+r <- add_block(s, r, de_table(fd("DESeq2_aggregated_noP5_annotated.csv")),
+               heading = "C. Sensitivity: counts summed per individual, passage-5 wells excluded")
+r <- add_block(s, r, rep_tab, heading = "D. Comparison with the published gene list (Vakkilainen et al. 2019, Table S4)")
+widths(s, 10)
+
+for (x in list(c("Table S18", "GSEA_Hallmark_RNAseq.csv", "Hallmark GSEA, fibroblasts."),
+               c("Table S19", "GSEA_GO_BP.csv",           "GO biological process GSEA, fibroblasts."))) {
+  d <- gsea_table(fd(x[2]))
+  r <- new_sheet(x[1], paste(x[1], x[3], sep = ". "),
+                 "Primary model; ranked by sign(log2FC) × −log10(P); positive NES = higher expression in patients. Sets with FDR < 0.05.")
+  add_block(x[1], r, d); widths(x[1], ncol(d) - 1)
+}
+```
+
+## Tables S20–S21. Methylation and expression
+
+```{r S20-S21}
+ctx <- c(fib = "Fibroblasts", cd8 = "CD8+ T cells", cd4 = "CD4+ T cells")
+od <- function(f) res("concordance_omics", f)
+s20a <- od("gene_hit_overlap_summary.csv") %>%
+  dplyr::transmute(Context = ctx[context], `Genes tested in both` = universe,
+                   `Methylation genes` = meth_hits, `DE genes` = rna_hits, `In both` = both,
+                   `Odds ratio` = odds_ratio, P = p_value)
+s20b <- od("shared_genes_per_context.csv") %>%
+  dplyr::transmute(Context = ctx[context], Gene = gene, `Representative CpG` = probe,
+                   `Methylation FDR (BACON)` = rep_fdr_meth, `Δβ (patient − control)` = rep_dbeta_meth,
+                   `Expression FDR` = padj_rna)
+set_tab <- function(f) od(f) %>% dplyr::transmute(Context = ctx[context], `Gene set` = set,
+                                                   `Methylation FDR` = meth_padj, `Expression FDR` = rna_padj)
+s <- "Table S20"
+r <- new_sheet(s, "Table S20. Genes and gene sets significant in both methylation and expression.",
+               "Methylation: case–control DMPs (BACON FDR < 0.05, |Δβ| >= 0.02), each gene represented by its most significant CpG. Expression: FDR < 0.05. Overlap: one-sided Fisher's exact test, background = genes tested in both.")
+r <- add_block(s, r, s20a, heading = "A. Gene-level overlap")
+r <- add_block(s, r, s20b, heading = "B. Genes significant in both layers")
+r <- add_block(s, r, set_tab("hallmark_shared_sets.csv"), heading = "C. Hallmark sets significant in both layers")
+r <- add_block(s, r, set_tab("GO_shared_sets.csv"),       heading = "D. GO biological-process terms significant in both layers")
+widths(s, 7)
+
+s21a <- od("promoter_directional_summary.csv") %>%
+  dplyr::transmute(Context = ctx[context], `Genes significant in both` = n_dual_sig,
+                   Concordant = n_concordant, `% concordant` = pct_concordant,
+                   `Tested (>= 10 genes)` = yn(tested), `Odds ratio` = odds_ratio,
+                   `Fisher P` = fisher_p, `Binomial P` = binom_p)
+s21b <- od("promoter_directional_genes.csv")
+s21b <- if (nrow(s21b)) s21b %>%
+  dplyr::transmute(Context = ctx[context], Gene = gene, `Promoter Δβ` = meth_dbeta,
+                   `Promoter FDR (BACON)` = meth_padj, `Methylation direction` = meth_dir,
+                   log2FC = log2FoldChange, `Expression FDR` = padj, `Expression direction` = rna_dir,
+                   Concordant = yn(concordant)) else s21b
+s <- "Table S21"
+r <- new_sheet(s, "Table S21. Promoter methylation versus expression direction.",
+               "Concordant: promoter hypermethylation with down-regulation, or hypomethylation with up-regulation. Tests run when >= 10 genes were significant in both layers.")
+r <- add_block(s, r, s21a, heading = "A. Summary")
+r <- add_block(s, r, s21b, heading = "B. Genes significant in both layers")
+widths(s, 9)
+```
+
+# 3. Write
+
+```{r write}
+out <- file.path(params$out_dir, params$out_file)
+saveWorkbook(wb, out, overwrite = TRUE)
+cat("Written:", out, "|", length(names(wb)), "sheets\n")
+stopifnot(identical(names(wb), paste("Table", paste0("S", 1:21))))
+```
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```

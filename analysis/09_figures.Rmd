@@ -1,0 +1,927 @@
+---
+title: "09 · Manuscript figures"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    code_folding: show
+params:
+  objects_dir:  "results/objects"
+  results_dir:  "results"
+  fig_dir:      "results/figures"
+  eforge_dir:   "results/eforge"
+  eforge_hyper: "eforge_hyper.850k.erc2-DHS.chart"
+  eforge_hypo:  "eforge_hypo.850k.erc2-DHS.chart"
+  final:        false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here::here())
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      dev = "ragg_png", dpi = if (isTRUE(params$final)) 300 else 150,
+                      cache = FALSE)
+```
+
+Reads only the objects and tables written by notebooks 02–08. Each panel is exported as a
+600-dpi PNG at its final size (mm, table `SZ`). Also writes Tables S10 and S13.
+
+```{r environment}
+suppressPackageStartupMessages({
+  library(ggplot2); library(patchwork); library(dplyr)
+  library(stringr); library(tidyr); library(data.table); library(scales)
+})
+source("R/plotting_helpers.R")
+ggplot2::theme_set(theme_pub())
+dir.create(params$fig_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+# Constants and helpers
+
+```{r fig-constants}
+FIG <- list(
+  title_pt = 7,
+  hyper = "#B2182B", hypo = "#2166AC", ns = "grey85",
+  group_cols    = c(control = "#7F7F7F", sibling = "#E08E0B", patient = "#6A3D9A"),
+  contrast_cols = c(`vs controls` = "#6A3D9A", `vs siblings` = "#E08E0B"),
+  ctx_cols = c(island = "#1B4F72", shore = "#48A383", shelf = "#C9822B", opensea = "#BDBDBD"),
+  lin_cols = c("T / thymus" = "#009E73", "B cell" = "#CC79A7", "NK" = "#56B4E9",
+               "Monocyte" = "#8C510A", "HSC" = "#4D4D4D", "Non-lymphoid" = "grey75"),
+  nes_low = "#2166AC", nes_mid = "#F7F7F7", nes_high = "#B2182B",
+  unsigned_low = "#252525")
+
+direction_cols <- c(direction_cols[setdiff(names(direction_cols), c("Hyper", "Hypo", "Up", "Down"))],
+                    Hyper = FIG$hyper, Hypo = FIG$hypo, Up = FIG$hyper, Down = FIG$hypo)
+group_labels <- c(control = "Control", sibling = "Sibling", patient = "Patient",
+                  CONTROL = "Control", CASE = "Patient")
+
+# Final panel sizes (mm); full page width 170 mm.
+SZ <- tibble::tribble(
+  ~file,                          ~w,  ~h,
+  "Fig1A_volcano_casecontrol",    85,  62,
+  "Fig1B_volcano_sibling",        85,  62,
+  "Fig1C_concordance",            55,  62,
+  "Fig1D_PVT1_locus",             80,  62,
+  "Fig1D_PVT1_individuals",       35,  62,
+  "Fig1E_GO_both",                85,  62,
+  "Fig1F_HM_both",                85,  62,
+  "Fig2A_clocks",                115,  58,
+  "Fig2B_birthlength",           115,  58,
+  "Fig2C_cpg_context",            55, 116,
+  "Fig2D_eforge_hyper",           85,  60,
+  "Fig2D_eforge_hypo",            85,  60,
+  "Fig2D_eforge_legend",         170,   8,
+  "Fig3A_CD8_volcano",            42,  75,
+  "Fig3B_CD8_hallmark",           60,  75,
+  "Fig3C_CD8_gobp",               68,  75,
+  "Fig3D_CD4_volcano",            42,  75,
+  "Fig3E_CD4_hallmark",           60,  75,
+  "Fig3F_CD4_gobp",               68,  75,
+  "Fig4A_volcano",               100,  62,
+  "Fig4B_cdkn1a",                 70,  62,
+  "Fig4C_hallmark",               85,  68,
+  "Fig4D_gobp",                   85,  68,
+  "Fig5A_dual_genes",             70, 165,
+  "Fig5B_HM_shared",             100,  80,
+  "Fig5C_GO_shared",             100,  85,
+  "FigS3_dual_cpgs",              85, 110,
+  "FigS4A_TNFRSF10B_locus",      120,  62,
+  "FigS4B_TNFRSF10B_individuals", 50,  62,
+  "FigS5A_dosage_pca",            85,  70,
+  "FigS5B_dosage_effects",        85,  85,
+  "FigS6_horvath_vs_age",         85,  75,
+  "FigS7_dunedinpace",            70,  75,
+  "FigS9A_welllevel_vs_individual", 70, 70,
+  "FigS9B_all_vs_noP5",           70,  70)
+
+FIG_THEME <- theme(
+  axis.title    = element_text(size = 7),
+  axis.text.x   = element_text(size = 6, colour = "black"),
+  axis.line     = element_line(linewidth = 0.3),
+  axis.ticks    = element_line(linewidth = 0.3),
+  axis.ticks.length = grid::unit(1, "mm"),
+  plot.title    = element_text(size = 7, hjust = 0),
+  plot.subtitle = element_text(size = 6, colour = "grey30", hjust = 0),
+  legend.title  = element_text(size = 6),
+  legend.text   = element_text(size = 6),
+  legend.key.size = grid::unit(2.5, "mm"),
+  strip.text    = element_text(size = 6.5))
+
+save_panel <- function(plot, file) {
+  if (inherits(plot, "patchwork")) {
+    th <- FIG_THEME; th$axis.text.x <- NULL
+    plot <- plot & th & theme(axis.text.y = element_text(size = 6, colour = "black"))
+  } else if (inherits(plot, "ggplot")) {
+    plot <- plot + FIG_THEME
+    ys <- tryCatch(ggplot_build(plot)$layout$panel_scales_y[[1]], error = function(e) NULL)
+    if (inherits(ys, "ScaleContinuousPosition"))
+      plot <- plot + theme(axis.text.y = element_text(size = 6, colour = "black"))
+  }
+  r <- SZ[SZ$file == file, ]
+  stopifnot(nrow(r) == 1)
+  f <- file.path(params$fig_dir, paste0(file, ".png"))
+  ggsave(f, plot, width = r$w, height = r$h, units = "mm", dpi = 600, bg = "white",
+         device = ragg::agg_png)
+  invisible(f)
+}
+
+load_rds  <- function(f) readRDS(file.path(params$objects_dir, f))
+read_res  <- function(...) fread(file.path(params$results_dir, ...), data.table = FALSE)
+
+# Gene-set names to conventional nomenclature
+pretty_set <- function(x, wrap = 30) {
+  x <- sub("^(HALLMARK|GOBP|GOCC|GOMF|KEGG|REACTOME)_", "", as.character(x))
+  x <- gsub("_", " ", x)
+  x <- ifelse(x == toupper(x), paste0(substr(x, 1, 1), tolower(substr(x, 2, nchar(x)))), x)
+  x <- sub("transforming growth factor beta", "TGF-beta", x, fixed = TRUE)
+  x <- sub(", RNA polymerase II-specific", " (Pol II)", x, fixed = TRUE)
+  fix <- c("Tnfa signaling via nfkb" = "TNFα signaling via NF-κB",
+           "Il2 stat5 signaling" = "IL-2/STAT5 signaling",
+           "Il6 jak stat3 signaling" = "IL-6/JAK/STAT3 signaling",
+           "P53 pathway" = "p53 pathway", "Mtorc1 signaling" = "mTORC1 signaling",
+           "Tgf beta signaling" = "TGF-β signaling",
+           "Interferon gamma response" = "IFN-γ response",
+           "Interferon alpha response" = "IFN-α response",
+           "E2f targets" = "E2F targets", "G2m checkpoint" = "G2/M checkpoint",
+           "Myc targets v1" = "MYC targets v1", "Myc targets v2" = "MYC targets v2",
+           "Kras signaling up" = "KRAS signaling up", "Kras signaling dn" = "KRAS signaling down",
+           "Pi3k akt mtor signaling" = "PI3K/AKT/mTOR signaling",
+           "Epithelial mesenchymal transition" = "Epithelial–mesenchymal transition",
+           "Dna repair" = "DNA repair", "Uv response up" = "UV response up",
+           "Uv response dn" = "UV response down")
+  x <- ifelse(x %in% names(fix), fix[x], x)
+  str_wrap(x, wrap)
+}
+
+# P values as 2.0 x 10^-6
+fmt_p <- function(p) vapply(p, function(v) {
+  if (is.na(v)) return("NA")
+  if (v >= 0.001) return(formatC(v, digits = 2, format = "fg"))
+  e <- floor(log10(v))
+  sprintf("%.1f × 10%s", v / 10^e,
+          chartr("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹",
+                 as.character(e)))
+}, character(1))
+
+tighten_ylab <- function(r_pad = 1, pad_r = 4, pad_l = 1)
+  theme(axis.title.y = element_text(margin = margin(r = r_pad)),
+        axis.text.y  = element_text(margin = margin(r = 1)),
+        plot.margin  = margin(4, pad_r, 4, pad_l))
+
+compact_legend <- function(p)
+  p + theme(legend.position = "bottom", legend.key.size = grid::unit(2.5, "mm"),
+            legend.title = element_blank())
+
+tight_guides <- function(p)
+  p + guides(colour = guide_colourbar(direction = "vertical", title.position = "top",
+                                      barwidth = grid::unit(2, "mm"), barheight = grid::unit(14, "mm")),
+             size   = guide_legend(direction = "vertical", title.position = "top", ncol = 1)) +
+    theme(legend.position = "right", legend.box = "vertical", legend.box.just = "left",
+          legend.margin = margin(0, 0, 0, 1), legend.spacing.y = grid::unit(2, "mm"),
+          legend.key.size = grid::unit(2.5, "mm"),
+          legend.title = element_text(size = 5.5), legend.text = element_text(size = 5))
+
+# Enrichment dot plot: top n_each enriched + top n_each suppressed sets (by adjusted P),
+# rows ordered by NES; x = -log10(adjusted P), size = set size, colour = NES
+enrich_dot <- function(df, n_each = 6, title = NULL) {
+  tc <- if ("Description" %in% names(df)) "Description" else "ID"
+  pc <- if ("p.adjust" %in% names(df)) "p.adjust" else "pvalue"
+  sz <- intersect(c("setSize", "Size"), names(df))[1]
+  top <- function(x) x %>% dplyr::arrange(.data[[pc]], dplyr::desc(abs(NES))) %>% utils::head(n_each)
+  d <- df %>% dplyr::distinct(.data[[tc]], .keep_all = TRUE)
+  d <- dplyr::bind_rows(top(dplyr::filter(d, NES > 0)), top(dplyr::filter(d, NES < 0))) %>%
+    dplyr::arrange(NES) %>%
+    dplyr::mutate(term = pretty_set(.data[[tc]], 34),
+                  neglogp = -log10(pmax(.data[[pc]], .Machine$double.xmin)))
+  d <- d[!duplicated(d$term), , drop = FALSE]
+  d$term <- factor(d$term, levels = d$term)
+  ggplot(d, aes(neglogp, term)) +
+    geom_point(aes(size = .data[[sz]], colour = NES)) +
+    scale_colour_gradient2(low = FIG$nes_low, mid = FIG$nes_mid, high = FIG$nes_high,
+                           midpoint = 0, name = "NES", n.breaks = 3) +
+    scale_size_continuous(name = "Set size", range = c(1.2, 4), breaks = function(l) pretty(l, 3)) +
+    scale_x_continuous(breaks = breaks_pretty(n = 4), expand = expansion(mult = c(0.10, 0.12))) +
+    labs(x = expression(-log[10]~"(adjusted P)"), y = NULL, title = title) +
+    theme_pub() +
+    theme(axis.text.y = element_text(size = 5.5, lineheight = 0.8),
+          plot.title  = element_text(size = FIG$title_pt, face = "bold", hjust = 0))
+}
+
+clean_gene <- function(x) vapply(strsplit(as.character(x), ";", fixed = TRUE), function(g) {
+  g <- g[g != "" & !is.na(g)]; if (!length(g)) NA_character_ else g[1] }, character(1))
+```
+
+```{r load-inputs}
+cc     <- load_rds("cc_figure_inputs.rds")
+sib    <- load_rds("sib_figure_inputs.rds")
+conc   <- load_rds("concordance_figure_inputs.rds")
+clocks <- load_rds("clocks_figure_inputs.rds")
+fib    <- load_rds("fib_figure_inputs.rds")
+omics  <- load_rds("omics_figure_inputs.rds")
+loci   <- load_rds("locus_data.rds")
+
+cc_gene_full <- cc$dmp_bacon_anno$Gene_Illumina_anno   # all annotated genes, for Fig 5A counts
+cc$dmp_bacon_anno$Gene_Illumina_anno <- clean_gene(cc$dmp_bacon_anno$Gene_Illumina_anno)
+sib$dmp_anno$Gene_Illumina_anno      <- clean_gene(sib$dmp_anno$Gene_Illumina_anno)
+```
+
+# Figure 1
+
+## A, B: volcano plots
+
+Labels: six most significant hyper- and hypomethylated genes (FDR < 0.05, |Δβ| ≥ 0.02).
+
+```{r fig1-AB}
+meth_volcano <- function(df, x, fdr, gene, fdr_thr, dbeta_thr, n_each = 6,
+                         title = NULL, ylab = expression(-log[10](FDR))) {
+  d <- data.frame(db = df[[x]], fdr = df[[fdr]], gene = as.character(df[[gene]]))
+  d$nlp <- -log10(pmax(d$fdr, 1e-300))
+  d$cls <- ifelse(d$fdr < fdr_thr, ifelse(d$db > 0, "Hyper", "Hypo"), "ns")
+  cand <- d[d$fdr < fdr_thr & abs(d$db) >= dbeta_thr & !is.na(d$gene) & d$gene != "", ]
+  cand <- cand[order(cand$fdr), ]
+  cand$dir <- ifelse(cand$db > 0, "Hyper", "Hypo")
+  lab <- pick_labels(cand, "dir", "fdr", "gene", n_each = n_each)
+  ggplot(d, aes(db, nlp)) +
+    geom_point(data = d[d$cls == "ns", ], colour = FIG$ns, size = 0.3) +
+    geom_point(data = d[d$cls != "ns", ], aes(colour = cls), size = 0.6, alpha = 0.8) +
+    geom_hline(yintercept = -log10(fdr_thr), linetype = "dashed", linewidth = 0.3, colour = "grey30") +
+    geom_vline(xintercept = c(-1, 1) * dbeta_thr, linetype = "dotted", linewidth = 0.3, colour = "grey45") +
+    ggrepel::geom_text_repel(data = lab, aes(label = gene), size = 5.5/.pt, fontface = "italic",
+                             colour = "black", bg.color = "white", bg.r = 0.15,
+                             min.segment.length = 0, segment.size = 0.2, segment.colour = "grey35",
+                             box.padding = 0.35, max.overlaps = Inf, seed = 1) +
+    scale_colour_manual(values = c(Hyper = FIG$hyper, Hypo = FIG$hypo), name = "Methylation change") +
+    scale_y_continuous(expand = expansion(mult = c(0.02, 0.12))) +
+    guides(colour = guide_legend(override.aes = list(size = 1.6, alpha = 1))) +
+    labs(x = expression(Delta*beta), y = ylab, title = title) +
+    theme_pub() + theme(legend.position = "bottom")
+}
+
+pA <- meth_volcano(cc$dmp_bacon_anno, "beta.difference", "adj.P.Val.bacon", "Gene_Illumina_anno",
+                   cc$params$fdr_thr, cc$params$dbeta_thr,
+                   title = "Patients vs unrelated controls",
+                   ylab = expression(-log[10](FDR[BACON]))) +
+  labs(subtitle = sprintf("%s DMPs; %s with |Δβ| ≥ 0.02",
+                          format(cc$dmp_counts$a2b_fdr, big.mark = ","),
+                          format(cc$dmp_counts$a2b_both, big.mark = ",")))
+pB <- meth_volcano(sib$dmp_anno, "beta.difference", "adj.P.Val", "Gene_Illumina_anno",
+                   sib$params$fdr_thr, sib$params$dbeta_thr, title = "Patients vs siblings") +
+  labs(subtitle = sprintf("%d DMPs; %d with |Δβ| ≥ 0.02",
+                          sib$dmp_counts$cpg_fdr, sib$dmp_counts$cpg_both))
+
+save_panel(compact_legend(pA) + tighten_ylab(), "Fig1A_volcano_casecontrol")
+save_panel(compact_legend(pB) + tighten_ylab(), "Fig1B_volcano_sibling")
+```
+
+## C: effect-size concordance
+
+```{r fig1-C}
+full_m <- conc$m
+thr <- cc$params$fdr_thr
+lab_cc <- "vs controls only"; lab_sib <- "vs siblings only"; lab_both <- "Both"
+cat_cols <- setNames(c(FIG$contrast_cols[["vs controls"]], FIG$contrast_cols[["vs siblings"]], "black"),
+                     c(lab_cc, lab_sib, lab_both))
+full_m$cat <- "ns"
+full_m$cat[full_m$fdr_cc  < thr] <- lab_cc
+full_m$cat[full_m$fdr_sib < thr] <- lab_sib
+full_m$cat[full_m$fdr_cc  < thr & full_m$fdr_sib < thr] <- lab_both
+print(table(full_m$cat))
+rho_db <- cor(full_m$db_cc, full_m$db_sib, method = "spearman", use = "complete.obs")
+
+p1C <- ggplot(full_m, aes(db_cc, db_sib)) +
+  geom_abline(slope = 1, linetype = "dashed", colour = "grey55", linewidth = 0.3) +
+  geom_hline(yintercept = 0, colour = "grey85", linewidth = 0.25) +
+  geom_vline(xintercept = 0, colour = "grey85", linewidth = 0.25) +
+  geom_point(data = subset(full_m, cat == "ns"),     colour = "grey85", size = 0.25, alpha = 0.35) +
+  geom_point(data = subset(full_m, cat == lab_cc),   aes(colour = cat), size = 0.45, alpha = 0.35) +
+  geom_point(data = subset(full_m, cat == lab_sib),  aes(colour = cat), size = 0.9,  alpha = 0.95) +
+  geom_point(data = subset(full_m, cat == lab_both), colour = "white", size = 1.7) +
+  geom_point(data = subset(full_m, cat == lab_both), aes(colour = cat), size = 1.1) +
+  scale_colour_manual(values = cat_cols, breaks = names(cat_cols), name = NULL) +
+  guides(colour = guide_legend(override.aes = list(size = 1.6, alpha = 1))) +
+  annotate("text", x = -Inf, y = Inf, label = sprintf("Spearman ρ = %.2f", rho_db),
+           hjust = -0.12, vjust = 1.8, size = 6/.pt, fontface = "bold") +
+  labs(x = expression(Delta*beta*", vs controls"), y = expression(Delta*beta*", vs siblings")) +
+  theme_pub() +
+  theme(legend.position = c(0.99, 0.02), legend.justification = c(1, 0),
+        legend.background = element_blank(), legend.key.size = grid::unit(2.5, "mm"),
+        legend.text = element_text(size = 5.5))
+save_panel(p1C, "Fig1C_concordance")
+```
+
+## D: *PVT1* locus (and Figure S4, *TNFRSF10B*)
+
+```{r fig1-D-figS4}
+grp_lv   <- c("Controls", "Siblings", "Patients")
+grp_cols <- setNames(unname(FIG$group_cols), grp_lv)
+grp_labs <- c(Controls = "Control", Siblings = "Sibling", Patients = "Patient")
+ctx_cols <- setNames(unname(FIG$ctx_cols), c("Island", "Shore", "Shelf", "Open sea"))
+
+locus_tracks <- function(d) {
+  d$summ$grp <- factor(as.character(d$summ$grp), levels = grp_lv)
+  xr <- range(c(d$summ$pos, d$dmr_cc, d$dmr_df$x0, d$dmr_df$x1), na.rm = TRUE)
+  xr <- xr + c(-1, 1) * 0.04 * diff(xr)
+  xs <- scale_x_continuous(labels = label_comma(scale = 1e-3, accuracy = if (diff(xr) > 10000) 1 else 0.1),
+                           breaks = breaks_pretty(n = 4))
+  dmr <- annotate("rect", xmin = d$dmr_cc[1], xmax = d$dmr_cc[2], ymin = -Inf, ymax = Inf, fill = "grey92")
+
+  top <- ggplot(d$summ, aes(pos, med, colour = grp, fill = grp)) +
+    dmr +
+    geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.15, colour = NA) +
+    geom_line(linewidth = 0.4) + geom_point(size = 0.7) +
+    scale_colour_manual(values = grp_cols, labels = grp_labs, name = NULL) +
+    scale_fill_manual(values = grp_cols, guide = "none") +
+    xs + scale_y_continuous(breaks = c(0, 0.5, 1)) +
+    coord_cartesian(xlim = xr, ylim = c(-0.02, 1.02), expand = FALSE) +
+    labs(x = NULL, y = expression(beta), title = d$gene) +
+    theme_pub() +
+    theme(axis.text.x = element_blank(), axis.ticks.x = element_blank(),
+          plot.title = element_text(face = "bold.italic"),
+          legend.position = "top", legend.justification = "right",
+          legend.margin = margin(0, 0, -3, 0), legend.key.size = grid::unit(2.5, "mm"))
+
+  track <- ggplot() +
+    geom_rect(data = d$runs, aes(xmin = x0, xmax = x1, ymin = 2.65, ymax = 3.35, fill = ctx)) +
+    geom_rect(data = d$dmr_df, aes(xmin = x0, xmax = x1, ymin = row - 0.3, ymax = row + 0.3),
+              fill = "grey30") +
+    scale_fill_manual(values = ctx_cols, breaks = names(ctx_cols), name = NULL) +
+    scale_y_continuous(breaks = c(3, 2, 1), labels = c("Context", "DMR, controls", "DMR, siblings")) +
+    xs + coord_cartesian(xlim = xr, ylim = c(0.5, 3.5), expand = FALSE) +
+    labs(x = paste0(d$chr, " position (kb, hg38)"), y = NULL) +
+    theme_pub() +
+    theme(axis.line.y = element_blank(), axis.ticks.y = element_blank(),
+          axis.text.x = element_text(size = 6, colour = "black"),
+          legend.position = "bottom", legend.key.size = grid::unit(2.2, "mm"),
+          legend.margin = margin(-2, 0, 0, 0))
+  wrap_plots(top, track, ncol = 1, heights = c(3, 1.2))
+}
+
+locus_box <- function(d) {
+  reg <- d$reg; reg$grp <- factor(as.character(reg$grp), levels = grp_lv)
+  ggplot(reg, aes(grp, beta, colour = grp)) +
+    geom_boxplot(outlier.shape = NA, width = 0.6, linewidth = 0.3) +
+    geom_point(size = 0.5, alpha = 0.5, position = position_jitter(width = 0.16, height = 0, seed = 1)) +
+    scale_colour_manual(values = grp_cols, guide = "none") +
+    scale_x_discrete(labels = grp_labs) +
+    labs(x = NULL, y = expression("Mean"~beta~"in DMR")) +
+    theme_pub() + theme(axis.text.x = element_text(angle = 35, hjust = 1))
+}
+
+save_panel(locus_tracks(loci$PVT1),      "Fig1D_PVT1_locus")
+save_panel(locus_box(loci$PVT1),         "Fig1D_PVT1_individuals")
+save_panel(locus_tracks(loci$TNFRSF10B), "FigS4A_TNFRSF10B_locus")
+save_panel(locus_box(loci$TNFRSF10B),    "FigS4B_TNFRSF10B_individuals")
+```
+
+## E, F: gene sets significant in both contrasts
+
+```{r fig1-EF}
+mg_cc  <- function(f) read_res("DMA_cases_controls", f)
+mg_sib <- function(f) read_res("DMA_cases_siblings", f)
+go_cc <- mg_cc("methylGSA_GO_casecontrol.csv");       go_sib <- mg_sib("methylGSA_GO_siblings.csv")
+hm_cc <- mg_cc("methylGSA_Hallmark_casecontrol.csv"); hm_sib <- mg_sib("methylGSA_Hallmark_siblings.csv")
+
+dumbbell_both <- function(a, b, n, label) {
+  tcc <- if ("Description" %in% names(a)) "Description" else "ID"
+  key <- intersect(a$ID[a$padj < 0.05], b$ID[b$padj < 0.05])
+  d <- data.frame(term = a[[tcc]][match(key, a$ID)],
+                  cc   = -log10(pmax(a$padj[match(key, a$ID)], .Machine$double.xmin)),
+                  sib  = -log10(pmax(b$padj[match(key, b$ID)], .Machine$double.xmin))) %>%
+    dplyr::arrange(dplyr::desc(cc + sib)) %>% utils::head(n)
+  d$term <- pretty_set(d$term, 46); d <- d[!duplicated(d$term), , drop = FALSE]
+  d$term <- factor(d$term, levels = rev(d$term))
+  long <- tidyr::pivot_longer(d, c(cc, sib), names_to = "contrast", values_to = "nlp") %>%
+    dplyr::mutate(contrast = factor(ifelse(contrast == "cc", "vs controls", "vs siblings"),
+                                    levels = names(FIG$contrast_cols)))
+  ggplot(long, aes(nlp, term)) +
+    geom_vline(xintercept = -log10(0.05), linetype = "dashed", colour = "grey60", linewidth = 0.3) +
+    geom_line(aes(group = term), colour = "grey70", linewidth = 0.3) +
+    geom_point(aes(colour = contrast), size = 1.4) +
+    scale_colour_manual(values = FIG$contrast_cols, name = NULL) +
+    scale_x_continuous(n.breaks = 4, limits = c(0, NA), expand = expansion(mult = c(0, 0.06))) +
+    labs(x = expression(-log[10]~"(adjusted P)"), y = NULL,
+         title = sprintf("%s (%d of %d shared)", label, min(n, length(key)), length(key))) +
+    theme_pub() + tighten_ylab() +
+    theme(legend.position = "bottom", legend.key.size = grid::unit(2.5, "mm"),
+          axis.text.y = element_text(size = 5.5, lineheight = 0.75),
+          plot.title  = element_text(size = FIG$title_pt, face = "bold", hjust = 0))
+}
+
+save_panel(dumbbell_both(go_cc, go_sib, 14, "Gene Ontology") + theme(legend.position = "none"),
+           "Fig1E_GO_both")
+save_panel(dumbbell_both(hm_cc, hm_sib, 12, "Hallmark"), "Fig1F_HM_both")
+```
+
+# Figure 2
+
+## A: age acceleration
+
+```{r fig2-A}
+metrics <- c("IEAA", "EEAA", "PhenoAA")
+acc_yr <- clocks$aa %>%
+  dplyr::select(sample_ID, Group, dplyr::all_of(metrics)) %>%
+  tidyr::pivot_longer(dplyr::all_of(metrics), names_to = "clock", values_to = "accel") %>%
+  dplyr::mutate(clock = factor(clock, levels = metrics))
+
+pstats <- clocks$aa_stats %>%
+  dplyr::filter(metric %in% metrics) %>%
+  tidyr::pivot_wider(id_cols = metric, names_from = comparison, values_from = c(estimate, p)) %>%
+  dplyr::mutate(clock = factor(metric, levels = metrics),
+                lab = sprintf("vs controls %+.1f y, P = %s\nvs siblings %+.1f y, P = %s",
+                              estimate_patient_vs_control, fmt_p(p_patient_vs_control),
+                              estimate_patient_vs_sibling, fmt_p(p_patient_vs_sibling)))
+
+p2A <- ggplot(acc_yr, aes(Group, accel, colour = Group)) +
+  geom_hline(yintercept = 0, colour = "grey40", linewidth = 0.4) +
+  geom_jitter(width = 0.15, size = 0.6, alpha = 0.5, seed = 1) +
+  stat_summary(fun = median, geom = "crossbar", width = 0.5, linewidth = 0.4, fatten = 1) +
+  geom_text(data = pstats, inherit.aes = FALSE, aes(x = -Inf, y = Inf, label = lab),
+            hjust = -0.04, vjust = 1.12, size = 5/.pt, lineheight = 0.95) +
+  facet_wrap(~ clock, nrow = 1, scales = "free_y") +
+  scale_colour_manual(values = FIG$group_cols, guide = "none") +
+  scale_x_discrete(labels = group_labels) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.38))) +
+  labs(x = NULL, y = "Age acceleration (years)") +
+  theme_pub() + tighten_ylab() +
+  theme(strip.background = element_blank(),
+        strip.text = element_text(size = 7, face = "bold", hjust = 0))
+save_panel(p2A, "Fig2A_clocks")
+```
+
+## B: birth length
+
+```{r fig2-B}
+bl_ann <- clocks$bl_stats %>%
+  dplyr::filter(metric %in% metrics) %>%
+  dplyr::mutate(metric = factor(metric, levels = metrics),
+                lab = sprintf("β = %+.2f, P = %s", beta, fmt_p(p)))
+bl_long <- clocks$aa %>%
+  dplyr::filter(Group == "patient", !is.na(birth_length_sd)) %>%
+  dplyr::select(sample_ID, birth_length_sd, dplyr::all_of(metrics)) %>%
+  tidyr::pivot_longer(dplyr::all_of(metrics), names_to = "metric", values_to = "accel") %>%
+  dplyr::mutate(metric = factor(metric, levels = metrics))
+
+p2B <- ggplot(bl_long, aes(birth_length_sd, accel)) +
+  geom_hline(yintercept = 0, colour = "grey80", linewidth = 0.3) +
+  geom_point(size = 0.9, alpha = 0.8, colour = FIG$group_cols[["patient"]]) +
+  geom_smooth(method = "lm", se = TRUE, colour = "black", linewidth = 0.5, fill = "grey75") +
+  geom_text(data = bl_ann, inherit.aes = FALSE, aes(x = Inf, y = Inf, label = lab),
+            hjust = 1.05, vjust = 1.15, size = 5/.pt, lineheight = 0.95) +
+  facet_wrap(~ metric, nrow = 1, scales = "free_y") +
+  scale_x_continuous(n.breaks = 5) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.20))) +
+  labs(x = "Birth length (SD score)", y = "Age acceleration (years)") +
+  theme_pub() +
+  theme(strip.background = element_blank(),
+        strip.text = element_text(size = 7, face = "bold", hjust = 0))
+save_panel(p2B, "Fig2B_birthlength")
+```
+
+## C: CpG-island context of DMPs (Table S10)
+
+Fisher's exact test per context, direction and contrast: DMPs of one direction vs all non-DMP probes.
+
+```{r fig2-C}
+ctx_levels <- c("island", "shore", "shelf", "opensea")
+ctx_enrich <- function(tbl, fdr_col, contrast) {
+  t <- tbl %>% dplyr::filter(isl %in% ctx_levels) %>%
+    dplyr::mutate(dmp = .data[[fdr_col]] < cc$params$fdr_thr &
+                        abs(beta.difference) >= cc$params$dbeta_thr,
+                  direction = ifelse(beta.difference > 0, "Hyper", "Hypo"))
+  bg <- !t$dmp
+  dplyr::bind_rows(lapply(c("Hyper", "Hypo"), function(dirn) {
+    inset <- t$dmp & t$direction == dirn
+    dplyr::bind_rows(lapply(ctx_levels, function(k) {
+      m  <- matrix(c(sum(inset & t$isl == k), sum(inset & t$isl != k),
+                     sum(bg & t$isl == k),    sum(bg & t$isl != k)), 2)
+      ft <- fisher.test(m)
+      data.frame(contrast = contrast, direction = dirn, isl = k, n_dmp = m[1, 1],
+                 OR = unname(ft$estimate), lo = ft$conf.int[1], hi = ft$conf.int[2], p = ft$p.value)
+    }))
+  }))
+}
+ctx_df <- dplyr::bind_rows(
+  ctx_enrich(cc$dmp_bacon_anno, "adj.P.Val.bacon", "vs controls"),
+  ctx_enrich(sib$dmp_anno,      "adj.P.Val",       "vs siblings"))
+write.csv(ctx_df, file.path(params$fig_dir, "TableS10_cpg_context_enrichment.csv"), row.names = FALSE)
+
+ctx_plot <- ctx_df %>%
+  dplyr::mutate(dplyr::across(c(OR, lo, hi), ~ pmin(pmax(log2(.x), -4), 4), .names = "l2{.col}"),
+                isl = factor(isl, levels = rev(ctx_levels),
+                             labels = rev(c("Island", "Shore", "Shelf", "Open sea"))),
+                contrast = factor(contrast, levels = names(FIG$contrast_cols)),
+                direction = factor(direction, levels = c("Hyper", "Hypo"),
+                                   labels = c("Hypermethylated", "Hypomethylated")))
+
+p2C <- ggplot(ctx_plot, aes(l2OR, isl, colour = contrast)) +
+  geom_vline(xintercept = 0, colour = "grey40", linewidth = 0.3) +
+  geom_pointrange(aes(xmin = l2lo, xmax = l2hi), position = position_dodge(width = 0.55),
+                  size = 0.18, linewidth = 0.4) +
+  facet_wrap(~ direction, ncol = 1) +
+  scale_colour_manual(values = FIG$contrast_cols, name = NULL) +
+  scale_x_continuous(limits = c(-4, 4), breaks = c(-4, -2, 0, 2, 4)) +
+  labs(x = expression(log[2]~"OR vs analysed probes"), y = NULL) +
+  theme_pub() +
+  theme(legend.position = "bottom", legend.key.size = grid::unit(2.5, "mm"),
+        legend.text = element_text(size = 5.5), strip.background = element_blank(),
+        strip.text = element_text(size = 6.5, face = "bold", hjust = 0))
+save_panel(p2C, "Fig2C_cpg_context")
+```
+
+## D: eFORGE (and Table S13)
+
+```{r fig2-D}
+read_dhs <- function(f, direction) {
+  d <- fread(file.path(params$eforge_dir, f), data.table = FALSE)
+  d$direction <- direction; d
+}
+ef_dhs <- dplyr::bind_rows(read_dhs(params$eforge_hyper, "Hypermethylated"),
+                           read_dhs(params$eforge_hypo,  "Hypomethylated"))
+
+pretty_cell <- function(x) {
+  x <- as.character(x)
+  x <- ifelse(grepl("^E050 ", x), "HSC, G-CSF-mobilised (F)",
+       ifelse(grepl("^E051 ", x), "HSC, G-CSF-mobilised (M)", x))
+  x <- sub("^E\\d+ ", "", x); x <- sub("Primary ", "", x)
+  x <- sub(" from peripheral blood$", " (PB)", x); x <- sub(" from cord blood$", " (CB)", x)
+  x <- sub("hematopoietic stem cells G-CSF-mobilized Female", "HSC (G-CSF,F)", x)
+  x <- sub("hematopoietic stem cells G-CSF-mobilized Male",   "HSC (G-CSF,M)", x)
+  x <- sub("hematopoietic stem cells.*", "HSC", x)
+  x <- sub("Natural Killer cells.*", "NK cells (PB)", x)
+  x <- sub("Monocytes-CD14\\+.*", "CD14+ monocytes", x)
+  x <- sub("H1 Derived Neuronal Progenitor Cultured Cells", "H1-neuronal prog.", x)
+  x <- sub("H1 Derived Mesenchymal Stem Cells", "H1-MSC", x)
+  x <- sub("IMR90 fetal lung fibroblasts Cell Line", "IMR90 (fetal lung fib.)", x)
+  x <- sub("Breast variant Human Mammary Epithelial Cells", "HMEC", x)
+  paste0(toupper(substr(x, 1, 1)), substring(x, 2))
+}
+lineage_of <- function(cell) dplyr::case_when(
+  grepl("thymus|T cell|T CD|T helper|T reg|Th17|effector", cell, ignore.case = TRUE) ~ "T / thymus",
+  grepl("B cell", cell, ignore.case = TRUE)                ~ "B cell",
+  grepl("Natural Killer|NK", cell, ignore.case = TRUE)     ~ "NK",
+  grepl("monocyte|CD14", cell, ignore.case = TRUE)         ~ "Monocyte",
+  grepl("hematopoietic|HSC", cell, ignore.case = TRUE)     ~ "HSC",
+  TRUE                                                     ~ "Non-lymphoid")
+
+top10 <- ef_dhs %>% dplyr::group_by(direction) %>% dplyr::arrange(dplyr::desc(Zscore)) %>%
+  dplyr::slice_head(n = 10) %>% dplyr::ungroup() %>%
+  dplyr::mutate(label = pretty_cell(Cell),
+                lineage = factor(lineage_of(Cell), levels = names(FIG$lin_cols)))
+print(dplyr::transmute(top10, direction, label, Zscore = round(Zscore, 2), Qvalue = signif(Qvalue, 3)))
+
+z_max <- max(top10$Zscore, na.rm = TRUE) * 1.08
+mk_ef <- function(dir, legend = FALSE) {
+  d <- dplyr::filter(top10, direction == dir)
+  lv <- make.unique(d$label, sep = " "); d$label <- factor(lv, levels = rev(lv))
+  ggplot(d, aes(Zscore, label, colour = lineage)) +
+    geom_segment(aes(x = 0, xend = Zscore, yend = label), linewidth = 0.5, show.legend = FALSE) +
+    geom_point(size = 2.2, show.legend = TRUE) +
+    scale_colour_manual(values = FIG$lin_cols, name = NULL, limits = names(FIG$lin_cols), drop = FALSE) +
+    scale_x_continuous(limits = c(0, z_max), expand = c(0, 0)) +
+    labs(x = "eFORGE enrichment (Z)", y = NULL, title = sub("ated$", "ated DMPs", dir)) +
+    theme_pub() +
+    theme(axis.text.y = element_text(size = 6), axis.ticks.y = element_blank(),
+          legend.position = if (legend) "bottom" else "none",
+          legend.key.size = grid::unit(2.5, "mm"),
+          plot.title = element_text(size = FIG$title_pt, face = "bold", hjust = 0,
+                                    colour = if (dir == "Hypermethylated") FIG$hyper else FIG$hypo)) +
+    guides(colour = guide_legend(nrow = 1))
+}
+save_panel(mk_ef("Hypermethylated"), "Fig2D_eforge_hyper")
+save_panel(mk_ef("Hypomethylated"),  "Fig2D_eforge_hypo")
+save_panel(cowplot::ggdraw(cowplot::get_legend(mk_ef("Hypomethylated", legend = TRUE))),
+           "Fig2D_eforge_legend")
+```
+
+```{r tableS13-fetal-thymus}
+ef <- fread(file.path(params$eforge_dir, params$eforge_hyper), data.table = FALSE)
+ef$Probe[is.na(ef$Probe)] <- ""
+pset <- setNames(strsplit(ef$Probe, ","), ef$Accession)
+
+cell <- ef$Cell
+thy  <- grepl("fetal thymus", cell, ignore.case = TRUE)
+isT  <- grepl("\\bT\\b|T cells|T helper|T regulatory|T CD|Th17", cell) & !thy
+pbT  <- isT & grepl("peripheral blood", cell, ignore.case = TRUE)
+circ <- pbT | (isT & grepl("cord blood", cell, ignore.case = TRUE)) |
+        grepl("B cell|Natural Killer|monocyte|hematopoietic stem", cell, ignore.case = TRUE)
+stopifnot(sum(thy) == 1)
+print(ef[thy | pbT | circ, c("Accession", "Cell")])
+
+u <- function(idx) unique(unlist(pset[idx]))
+thy_p <- u(thy); pbT_p <- u(pbT); circ_p <- u(circ)
+cat("Fetal-thymus probes:", length(thy_p),
+    "| not in PB T-cell DHS:", length(setdiff(thy_p, pbT_p)),
+    "| not in any circulating reference:", length(setdiff(thy_p, circ_p)), "\n")
+
+write.csv(data.frame(Probe = thy_p,
+                     Overlaps_PB_Tcell_DHS        = ifelse(thy_p %in% pbT_p,  "Y", "N"),
+                     Overlaps_any_circulating_ref = ifelse(thy_p %in% circ_p, "Y", "N")),
+          file.path(params$fig_dir, "TableS13_fetal_thymus_probes.csv"), row.names = FALSE)
+```
+
+# Figure 3
+
+```{r fig3}
+blood <- function(f) read_res("deseq2_bloodcells", f)
+de_cd8 <- blood("DESeq2_RHH3_CD8_annotated.csv"); de_cd4 <- blood("DESeq2_RHH3_CD4_annotated.csv")
+hm_cd8 <- blood("GSEA_Hallmark_CD8.csv");         hm_cd4 <- blood("GSEA_Hallmark_CD4.csv")
+go_cd8 <- blood("GSEA_GO_BP_CD8.csv");            go_cd4 <- blood("GSEA_GO_BP_CD4.csv")
+
+rna_volcano <- function(res, title, box_padding = 0.25) {
+  res$sig <- with(res, ifelse(!is.na(padj) & padj < 0.05, ifelse(log2FoldChange > 0, "Up", "Down"), "ns"))
+  named <- as.data.frame(res)[!is.na(res$symbol) & res$symbol != "", ]
+  lab <- pick_labels(named, "sig", "padj", "symbol", n_each = 6, up = "Up", down = "Down")
+  p <- ggplot(res, aes(log2FoldChange, -log10(pmax(padj, .Machine$double.xmin)))) +
+    geom_point(aes(colour = sig), size = 0.5, alpha = 0.8) +
+    scale_colour_manual(values = c(Up = FIG$hyper, Down = FIG$hypo, ns = FIG$ns), guide = "none") +
+    ggrepel::geom_text_repel(data = lab, aes(label = symbol), size = 5.5/.pt, fontface = "italic",
+                             max.overlaps = Inf, bg.color = "white", bg.r = 0.15,
+                             min.segment.length = 0, segment.size = 0.2, segment.colour = "grey35",
+                             box.padding = box_padding, seed = 1) +
+    labs(x = expression(log[2]~fold~change), y = expression(-log[10](FDR)), title = title,
+         subtitle = sprintf("%d DEGs (FDR < 0.05)", sum(res$sig != "ns", na.rm = TRUE))) +
+    theme_pub() + theme(plot.title = element_text(size = FIG$title_pt, face = "bold", hjust = 0))
+  p
+}
+
+save_panel(rna_volcano(de_cd8, "CD8⁺ T cells"),                        "Fig3A_CD8_volcano")
+save_panel(tight_guides(enrich_dot(hm_cd8, title = "Hallmark")),             "Fig3B_CD8_hallmark")
+save_panel(tight_guides(enrich_dot(go_cd8, title = "GO biological process")), "Fig3C_CD8_gobp")
+save_panel(rna_volcano(de_cd4, "CD4⁺ T cells"),                        "Fig3D_CD4_volcano")
+save_panel(tight_guides(enrich_dot(hm_cd4, title = "Hallmark")),             "Fig3E_CD4_hallmark")
+save_panel(tight_guides(enrich_dot(go_cd4, title = "GO biological process")), "Fig3F_CD4_gobp")
+```
+
+# Figure 4
+
+```{r fig4}
+fibr <- function(f) read_res("rnaseq_fib_output", f)
+res_fib <- fibr("DESeq2_welllevel_PRIMARY_annotated.csv")
+gsea_hm <- fibr("GSEA_Hallmark_RNAseq.csv")
+gsea_go <- fibr("GSEA_GO_BP.csv")
+
+p4A <- rna_volcano(res_fib, "Fibroblasts, patients vs controls", box_padding = 0.3) + tighten_ylab()
+save_panel(p4A, "Fig4A_volcano")
+
+# B: CDKN1A per well, shaped by passage; diamonds = individual means
+gv <- fib$gene_vsd
+gv$group <- factor(gv$group, levels = c("CONTROL", "CASE"))
+gv_ind <- gv %>% dplyr::group_by(individual, group) %>%
+  dplyr::summarise(mean_vsd = mean(CDKN1A_vsd), .groups = "drop")
+cd_row <- fib$res_primary[which(fib$res_primary$symbol == "CDKN1A")[1], ]
+
+p4B <- ggplot(gv, aes(group, CDKN1A_vsd)) +
+  geom_point(aes(colour = group, shape = passage), size = 1.3, alpha = 0.85,
+             position = position_jitter(width = 0.16, height = 0, seed = 1)) +
+  geom_point(data = gv_ind, aes(group, mean_vsd, fill = "Individual mean"),
+             shape = 23, size = 1.9, colour = "black", stroke = 0.2) +
+  scale_fill_manual(values = c("Individual mean" = "black"), name = NULL) +
+  scale_colour_manual(values = c(CONTROL = FIG$group_cols[["control"]],
+                                 CASE    = FIG$group_cols[["patient"]]), guide = "none") +
+  scale_shape_manual(values = c(P2 = 15, P3 = 16, P4 = 17, P5 = 4), name = "Passage",
+                     labels = c(P2 = "2", P3 = "3", P4 = "4", P5 = "5")) +
+  guides(shape = guide_legend(order = 1), fill = guide_legend(order = 2)) +
+  scale_x_discrete(labels = group_labels) +
+  labs(x = NULL, y = expression(italic(CDKN1A)~"(VST)"), title = "CDKN1A",
+       subtitle = sprintf("log₂FC = %.2f, FDR = %s", cd_row$log2FoldChange, fmt_p(cd_row$padj))) +
+  theme_pub() + tighten_ylab() +
+  theme(legend.position = "bottom", legend.box = "vertical",
+        legend.spacing.y = grid::unit(0.5, "mm"), legend.key.size = grid::unit(2.5, "mm"),
+        plot.title = element_text(size = FIG$title_pt, face = "bold.italic", hjust = 0),
+        plot.subtitle = element_text(size = 6, colour = "grey30"))
+save_panel(p4B, "Fig4B_cdkn1a")
+
+save_panel(tight_guides(enrich_dot(gsea_hm, title = "Hallmark")),             "Fig4C_hallmark")
+save_panel(tight_guides(enrich_dot(gsea_go, title = "GO biological process")), "Fig4D_gobp")
+```
+
+# Figure 5
+
+Colour = RNA evidence, size = methylation evidence; shape = CpG-island context of the most
+significant CpG; bracketed number = significant CpGs (FDR < 0.05, |Δβ| ≥ 0.02) per gene.
+
+```{r fig5}
+dual_dot <- function(df, item_col, rna_col, meth_col, title, subtitle = NULL,
+                     cap_n = 20, wrap = 34, item_size = 4.5, italic = FALSE) {
+  tiny <- .Machine$double.xmin
+  d <- df %>%
+    dplyr::mutate(item    = as.character(.data[[item_col]]),
+                  context = factor(context, levels = sort(unique(context))),
+                  rna_e   = pmin(-log10(pmax(.data[[rna_col]],  tiny)), 30),
+                  meth_e  = pmin(-log10(pmax(.data[[meth_col]], tiny)), 30))
+  keep <- d %>% dplyr::group_by(context) %>%
+    dplyr::slice_max(rna_e, n = cap_n, with_ties = FALSE) %>% dplyr::ungroup() %>%
+    dplyr::distinct(item) %>% dplyr::pull(item)
+  d <- dplyr::filter(d, item %in% keep)
+  ord <- d %>% dplyr::group_by(item) %>%
+    dplyr::summarise(ctx = min(as.integer(context)), sc = max(rna_e, na.rm = TRUE), .groups = "drop") %>%
+    dplyr::arrange(dplyr::desc(ctx), sc) %>% dplyr::pull(item)
+  lab <- setNames(if (italic) ord else pretty_set(ord, wrap), ord)
+  d$item <- factor(d$item, levels = ord)
+
+  has_isl <- "isl" %in% names(d)
+  if (has_isl)
+    d$isl <- factor(ifelse(is.na(d$isl), "unknown", d$isl),
+                    levels = c("island", "shore", "shelf", "opensea", "unknown"))
+  if ("n_cpg" %in% names(d)) {
+    nn  <- tapply(d$n_cpg, d$item, max, na.rm = TRUE)
+    lab <- setNames(ifelse(!is.na(nn[ord]) & nn[ord] > 1, paste0(lab, " (", nn[ord], ")"), lab), ord)
+  }
+  x_lab <- function(x) parse(text = dplyr::case_when(
+    tolower(x) == "cd4" ~ "CD4^'+'", tolower(x) == "cd8" ~ "CD8^'+'",
+    tolower(x) == "fib" ~ "'Fibroblasts'", TRUE ~ paste0("'", x, "'")))
+
+  p <- ggplot(d, aes(context, item)) +
+    (if (has_isl) geom_point(aes(colour = rna_e, size = meth_e, shape = isl))
+     else         geom_point(aes(colour = rna_e, size = meth_e))) +
+    scale_y_discrete(labels = lab) +
+    scale_x_discrete(labels = x_lab) +
+    scale_colour_viridis_c(option = "mako", direction = -1, begin = 0.15, end = 0.85,
+                           name = "RNA\n−log₁₀(adj. P)") +
+    scale_size_continuous(name = "Methylation\n−log₁₀(FDR)", range = c(0.8, 3.5)) +
+    labs(x = NULL, y = NULL, title = title, subtitle = subtitle) +
+    theme_pub() +
+    theme(panel.grid.major.y = element_line(colour = "grey92", linewidth = 0.2),
+          axis.text.y = element_text(size = item_size, lineheight = 0.8,
+                                     face = if (italic) "italic" else "plain"),
+          axis.text.x = element_text(size = 6),
+          legend.position = "right", legend.box = "vertical",
+          legend.key.size = grid::unit(2.5, "mm"),
+          legend.title = element_text(size = 5.5), legend.text = element_text(size = 5),
+          plot.title = element_text(size = FIG$title_pt, face = "bold", hjust = 0),
+          plot.subtitle = element_text(size = 5, colour = "grey30"))
+  if (has_isl)
+    p <- p + scale_shape_manual(values = c(island = 16, shore = 17, shelf = 15, opensea = 18, unknown = 4),
+                                labels = c(island = "Island", shore = "Shore", shelf = "Shelf",
+                                           opensea = "Open sea", unknown = "Unknown"),
+                                name = "CpG context", drop = TRUE) +
+      guides(shape = guide_legend(override.aes = list(size = 2, colour = "grey30")))
+  p
+}
+
+# Shape: CpG-island context of the gene's representative (most significant) CpG, as used in 07.
+# Brackets: number of significant CpGs (FDR < 0.05 and |dbeta| >= 0.02) annotated to the gene.
+dmp_all <- cc$dmp_bacon_anno
+is_dmp  <- dmp_all$adj.P.Val.bacon < cc$params$fdr_thr &
+           abs(dmp_all$beta.difference) >= cc$params$dbeta_thr
+gl <- strsplit(as.character(cc_gene_full[is_dmp]), ";", fixed = TRUE)
+n_by_gene <- data.frame(gene  = trimws(unlist(gl)),
+                        probe = rep(dmp_all$IlmnID[is_dmp], lengths(gl))) %>%
+  dplyr::filter(gene != "") %>% dplyr::distinct(gene, probe) %>%
+  dplyr::count(gene, name = "n_cpg")
+sg <- omics$shared_genes %>%
+  dplyr::left_join(dplyr::select(dmp_all, IlmnID, isl), by = c("probe" = "IlmnID")) %>%
+  dplyr::left_join(n_by_gene, by = "gene")
+
+save_panel(dual_dot(sg, "gene", "padj_rna", "rep_fdr_meth", "Genes significant in both layers",
+                    cap_n = 20, wrap = 40, item_size = 5, italic = TRUE), "Fig5A_dual_genes")
+save_panel(dual_dot(omics$hm_shared, "set", "rna_padj", "meth_padj",
+                    "Hallmark sets significant in both layers", cap_n = 6, wrap = 42, item_size = 5),
+           "Fig5B_HM_shared")
+save_panel(dual_dot(omics$go_shared, "set", "rna_padj", "meth_padj",
+                    "GO:BP terms significant in both layers",
+                    subtitle = "top 6 per compartment by RNA evidence",
+                    cap_n = 6, wrap = 42, item_size = 5), "Fig5C_GO_shared")
+```
+
+# Supplementary figures
+
+## S3: CpGs significant in both contrasts
+
+```{r figS3}
+ll <- conc$shared_sig %>%
+  dplyr::left_join(cc$dmp_bacon_anno[, c("IlmnID", "isl")], by = c("probe" = "IlmnID")) %>%
+  dplyr::arrange(db_cc) %>%
+  dplyr::group_by(gene, isl) %>%
+  dplyr::mutate(lab = if (dplyr::n() > 1) sprintf("%s (%s %d)", gene, isl, dplyr::row_number())
+                      else sprintf("%s (%s)", gene, isl)) %>%
+  dplyr::ungroup()
+ll$lab <- factor(ll$lab, levels = ll$lab)
+
+pS3 <- ggplot(ll, aes(db_cc, lab, colour = direction)) +
+  geom_segment(aes(x = 0, xend = db_cc, yend = lab), linewidth = 0.3) +
+  geom_point(aes(x = db_sib), shape = 1, size = 1.1, colour = "grey50", stroke = 0.5) +
+  geom_point(size = 1.3) +
+  geom_vline(xintercept = 0, colour = "grey40", linewidth = 0.3) +
+  scale_colour_manual(values = direction_cols[c("Hyper", "Hypo")], name = NULL) +
+  labs(x = expression(Delta*beta*", vs controls (filled) and vs siblings (open)"), y = NULL) +
+  theme_pub() +
+  theme(legend.position = "bottom", legend.key.size = grid::unit(2.5, "mm"),
+        axis.text.y = element_text(size = 5, face = "italic"))
+save_panel(pS3, "FigS3_dual_cpgs")
+```
+
+## S5: *RMRP* allele dosage
+
+```{r figS5}
+dp <- sib$dosage_pca
+dose_cols <- setNames(c("#F6C870", "#C26A00", FIG$group_cols[["patient"]]), levels(dp$scores$dosage))
+
+pS5A <- ggplot(dp$scores, aes(PC1, PC2, fill = dosage)) +
+  geom_point(shape = 21, size = 1.8, colour = "grey20", stroke = 0.25) +
+  scale_fill_manual(values = dose_cols, name = NULL) +
+  labs(x = sprintf("PC1 (%.0f%% variance)", 100 * dp$var_exp[1]),
+       y = sprintf("PC2 (%.0f%% variance)", 100 * dp$var_exp[2]),
+       title = sprintf("%d case–sibling DMPs", dp$n_cpg),
+       subtitle = sprintf("Carrier vs non-carrier siblings, PC1: Δ = %.2f, P = %s",
+                          dp$carrier_vs_noncarrier$Value, fmt_p(dp$carrier_vs_noncarrier$`p-value`))) +
+  theme_pub() +
+  theme(legend.position = "bottom", legend.direction = "vertical", legend.key.size = grid::unit(2.5, "mm"))
+save_panel(pS5A, "FigS5A_dosage_pca")
+
+eff <- dp$effects; s <- dp$summary
+lim <- max(abs(c(eff$b_carrier, eff$b_patient))) * 1.05
+ref <- data.frame(model = factor(c("Recessive", "Additive", "Dominant"),
+                                 levels = c("Recessive", "Additive", "Dominant")),
+                  slope = c(0, 0.5, 1))
+pS5B <- ggplot(eff, aes(b_patient, b_carrier)) +
+  geom_abline(data = ref, aes(intercept = 0, slope = slope, linetype = model),
+              colour = "grey45", linewidth = 0.35) +
+  geom_hline(yintercept = 0, colour = "grey85", linewidth = 0.25) +
+  geom_vline(xintercept = 0, colour = "grey85", linewidth = 0.25) +
+  geom_point(shape = 21, fill = "#C26A00", colour = "grey20", size = 1.8, stroke = 0.25) +
+  scale_linetype_manual(values = c(Recessive = "solid", Additive = "dashed", Dominant = "dotted"),
+                        name = NULL) +
+  coord_equal(xlim = c(-lim, lim), ylim = c(-lim, lim)) +
+  labs(x = "Patient vs non-carrier (M-value effect)", y = "Carrier vs non-carrier (M-value effect)",
+       subtitle = sprintf("Median ratio %.2f (95%% CI %.2f to %.2f); slope %.2f",
+                          s$median_ratio, s$ratio_lo, s$ratio_hi, s$slope)) +
+  theme_pub() + theme(legend.position = "bottom")
+save_panel(pS5B, "FigS5B_dosage_effects")
+```
+
+## S6: Horvath age vs chronological age
+
+```{r figS6}
+d <- clocks$aa %>% tidyr::drop_na(Horvath2, Age_at_sampling)
+r_by <- d %>% dplyr::group_by(Group) %>%
+  dplyr::summarise(r = cor(Age_at_sampling, Horvath2), n = dplyr::n(), .groups = "drop")
+lab_r <- setNames(sprintf("%s (r = %.2f, n = %d)", group_labels[as.character(r_by$Group)], r_by$r, r_by$n),
+                  as.character(r_by$Group))
+
+pS6 <- ggplot(d, aes(Age_at_sampling, Horvath2, colour = Group)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey55", linewidth = 0.3) +
+  geom_point(size = 0.9, alpha = 0.8) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 0.4) +
+  scale_colour_manual(values = FIG$group_cols, labels = lab_r, name = NULL) +
+  coord_equal() +
+  labs(x = "Chronological age (years)", y = "Horvath skin & blood age (years)") +
+  theme_pub() +
+  theme(legend.position = c(0.02, 0.98), legend.justification = c(0, 1),
+        legend.background = element_blank())
+save_panel(pS6, "FigS6_horvath_vs_age")
+```
+
+## S7: DunedinPACE
+
+```{r figS7}
+ps <- clocks$pace_stats
+est <- function(cmp, col) ps[[col]][ps$comparison == cmp]
+pS7 <- ggplot(tidyr::drop_na(clocks$aa, DunedinPACE), aes(Group, DunedinPACE, colour = Group)) +
+  geom_hline(yintercept = 1, colour = "grey75", linewidth = 0.3, linetype = "dashed") +
+  geom_point(position = position_jitter(width = 0.18, height = 0, seed = 1), size = 0.8, alpha = 0.85) +
+  stat_summary(fun = median, fun.min = median, fun.max = median, geom = "crossbar",
+               width = 0.5, linewidth = 0.3, colour = "black") +
+  scale_colour_manual(values = FIG$group_cols, guide = "none") +
+  scale_x_discrete(labels = group_labels) +
+  labs(x = NULL, y = "DunedinPACE (years/year)",
+       subtitle = sprintf("vs controls: %+.3f, P = %s\nvs siblings: %+.3f, P = %s",
+                          est("patient_vs_control", "estimate"), fmt_p(est("patient_vs_control", "p")),
+                          est("patient_vs_sibling", "estimate"), fmt_p(est("patient_vs_sibling", "p")))) +
+  theme_pub()
+save_panel(pS7, "FigS7_dunedinpace")
+```
+
+## S9: fibroblast model agreement
+
+```{r figS9}
+lfc_panel <- function(a, b, xlab, ylab) {
+  m <- dplyr::inner_join(a[, c("gene_id", "log2FoldChange")], b[, c("gene_id", "log2FoldChange")],
+                         by = "gene_id", suffix = c("_x", "_y")) %>% tidyr::drop_na()
+  rho <- cor(m$log2FoldChange_x, m$log2FoldChange_y, method = "spearman")
+  ggplot(m, aes(log2FoldChange_x, log2FoldChange_y)) +
+    geom_point(size = 0.3, alpha = 0.3, colour = "grey30") +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey50", linewidth = 0.3) +
+    annotate("text", x = -Inf, y = Inf, hjust = -0.2, vjust = 1.5, size = 6 / .pt,
+             label = sprintf("ρ = %.2f", rho)) +
+    labs(x = xlab, y = ylab) + theme_pub()
+}
+save_panel(lfc_panel(fib$res_primary, fib$res_agg,
+                     expression(log[2]~"FC, well-level (primary)"), expression(log[2]~"FC, per individual")),
+           "FigS9A_welllevel_vs_individual")
+save_panel(lfc_panel(fib$res_agg, fib$res_agg_noP5,
+                     expression(log[2]~"FC, all passages"), expression(log[2]~"FC, passage 5 excluded")),
+           "FigS9B_all_vs_noP5")
+```
+
+# Panel sizes
+
+```{r size-sheet}
+print(as.data.frame(SZ), row.names = FALSE)
+```
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```

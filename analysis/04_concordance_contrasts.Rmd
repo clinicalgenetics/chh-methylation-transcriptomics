@@ -1,0 +1,211 @@
+---
+title: "04 · Concordance between the case–control and case–sibling contrasts"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: show
+params:
+  input_dir:   "results"
+  cc_dir:      "results/DMA_cases_controls"
+  sib_dir:     "results/DMA_cases_siblings"
+  output_dir:  "results/concordance_CC_vs_Sib"
+  objects_dir: "results/objects"
+  manifest:    "data/infinium-methylationepic-v-1-0-b5-manifest-file.csv"
+  fdr_thr:     0.05
+  dbeta_thr:   0.02
+  seed:        123
+---
+
+```{r setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here::here())
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, cache = FALSE)
+set.seed(params$seed)
+```
+
+Case–control statistics are BACON-calibrated; case–sibling statistics are uncalibrated.
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(data.table)
+  library(dplyr)
+  library(tidyr)
+})
+dir.create(params$output_dir,  recursive = TRUE, showWarnings = FALSE)
+dir.create(params$objects_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+# 1. CpG-level concordance
+
+```{r import-align}
+cc  <- fread(file.path(params$cc_dir,  "DMP_patientVScontrols_BACON_anno.csv"), data.table = FALSE)
+sib <- fread(file.path(params$sib_dir, "DMP_patientVSsiblings_anno.csv"),       data.table = FALSE)
+
+m <- dplyr::inner_join(
+  data.frame(probe = cc$V1,  t_cc  = cc$t.bacon, db_cc  = cc$beta.difference,
+             p_cc  = cc$P.Value.bacon, fdr_cc = cc$adj.P.Val.bacon),
+  data.frame(probe = sib$V1, t_sib = sib$t,      db_sib = sib$beta.difference,
+             p_sib = sib$P.Value,      fdr_sib = sib$adj.P.Val),
+  by = "probe")
+stopifnot(!any(duplicated(m$probe)))
+cat("Shared probes:", nrow(m), "\n")
+```
+
+```{r correlation-sign}
+rho_t  <- cor(m$t_cc,  m$t_sib,  method = "spearman")
+rho_db <- cor(m$db_cc, m$db_sib, method = "spearman")
+
+sig_either <- dplyr::filter(m, p_cc < 0.05 | p_sib < 0.05)
+ss_either  <- sign(sig_either$db_cc) == sign(sig_either$db_sib)
+bt <- binom.test(sum(ss_either), length(ss_either), p = 0.5, alternative = "greater")
+
+sig_both <- dplyr::filter(m, fdr_cc < params$fdr_thr & fdr_sib < params$fdr_thr)
+ss_both  <- sign(sig_both$db_cc) == sign(sig_both$db_sib)
+
+knitr::kable(data.frame(
+  statistic = c("Spearman rho, delta-beta", "Spearman rho, t",
+                "Sign concordance, nominal P < 0.05 in either (%)", "Binomial P",
+                "FDR-significant in both (n)", "Sign concordance among these (%)"),
+  value = c(round(rho_db, 3), round(rho_t, 3), round(100 * mean(ss_either), 1),
+            signif(bt$p.value, 3), nrow(sig_both), round(100 * mean(ss_both), 1))))
+```
+
+## CpGs significant in both contrasts (Figure S3)
+
+```{r shared-significant}
+manifest <- fread(params$manifest, skip = 7, data.table = FALSE)
+
+shared_sig <- sig_both %>% dplyr::arrange(fdr_cc)
+shared_sig$gene <- sub(";.*", "", manifest$UCSC_RefGene_Name[match(shared_sig$probe, manifest$IlmnID)])
+no_gene <- is.na(shared_sig$gene) | shared_sig$gene == ""
+shared_sig$gene[no_gene] <- shared_sig$probe[no_gene]
+shared_sig$direction <- ifelse(shared_sig$db_cc < 0, "Hypo", "Hyper")
+
+print(shared_sig[, c("probe", "gene", "direction", "db_cc", "db_sib", "fdr_cc", "fdr_sib")])
+fwrite(shared_sig, file.path(params$output_dir, "shared_significant_probes.csv"))
+```
+
+# 2. Gene-set concordance (Tables S5–S6)
+
+methylRRA NES is unsigned; concordance is reported as NES correlation and overlap of significant sets.
+
+```{r methylgsa-concordance}
+read_mg <- function(dir, f) fread(file.path(dir, f), data.table = FALSE)
+join_nes <- function(a, b) {
+  if (!"Description" %in% names(a)) a$Description <- a$ID
+  dplyr::inner_join(
+    a[, c("ID", "Description", "NES", "padj")] %>% dplyr::rename(NES_cc = NES, padj_cc = padj),
+    b[, c("ID", "NES", "padj")]                %>% dplyr::rename(NES_sib = NES, padj_sib = padj),
+    by = "ID")
+}
+go_m <- join_nes(read_mg(params$cc_dir, "methylGSA_GO_casecontrol.csv"),
+                 read_mg(params$sib_dir, "methylGSA_GO_siblings.csv"))
+h_m  <- join_nes(read_mg(params$cc_dir, "methylGSA_Hallmark_casecontrol.csv"),
+                 read_mg(params$sib_dir, "methylGSA_Hallmark_siblings.csv"))
+
+conc_row <- function(df, label) data.frame(
+  collection = label, n_shared_tested = nrow(df),
+  NES_rho  = round(cor(df$NES_cc, df$NES_sib, method = "spearman"), 3),
+  sig_cc   = sum(df$padj_cc  < params$fdr_thr),
+  sig_sib  = sum(df$padj_sib < params$fdr_thr),
+  sig_both = sum(df$padj_cc  < params$fdr_thr & df$padj_sib < params$fdr_thr))
+pw_conc <- rbind(conc_row(go_m, "GO"), conc_row(h_m, "Hallmark"))
+knitr::kable(pw_conc)
+
+both_sig <- function(df) df %>%
+  dplyr::filter(padj_cc < params$fdr_thr & padj_sib < params$fdr_thr) %>%
+  dplyr::arrange(padj_cc)
+fwrite(both_sig(go_m), file.path(params$output_dir, "methylGSA_GO_significant_both_contrasts.csv"))
+fwrite(both_sig(h_m),  file.path(params$output_dir, "methylGSA_Hallmark_significant_both_contrasts.csv"))
+```
+
+# 3. Locus data for DMRs called in both contrasts (Figure 1D, Figure S4)
+
+DMRs matched by coordinate overlap with a target interval (hg38). β values unadjusted.
+
+```{r locus-data}
+grp_map <- c("patient" = "Patients", "healthy sibling" = "Siblings",
+             "matched unrelated healthy control" = "Controls")
+ph <- read.csv(file.path(params$input_dir, "pheno_filter.csv"), stringsAsFactors = FALSE) |>
+  dplyr::filter(Group %in% names(grp_map)) |>
+  dplyr::mutate(grp = factor(grp_map[Group], levels = grp_map))
+
+betas_fil <- fread(file.path(params$input_dir, "betas_filter.csv"), data.table = FALSE)
+rownames(betas_fil) <- betas_fil$V1; betas_fil$V1 <- NULL
+bet <- as.matrix(betas_fil[, ph$sample_ID, drop = FALSE])
+stopifnot(identical(colnames(bet), ph$sample_ID))
+
+ctx_map <- c(Island = "Island", N_Shore = "Shore", S_Shore = "Shore",
+             N_Shelf = "Shelf", S_Shelf = "Shelf", OpenSea = "Open sea")
+anno <- cc |>
+  dplyr::transmute(IlmnID, chr = Chromosome, pos = as.numeric(Position),
+                   ctx = dplyr::coalesce(unname(ctx_map[Island_anno]), "Open sea"))
+
+read_dmr <- function(f) { d <- fread(f, data.table = FALSE); d[, !grepl("\\.1$", names(d)), drop = FALSE] }
+dmr_cc  <- read_dmr(file.path(params$cc_dir,  "DMR_CASESVSCONTROLS_hg38.csv"))
+dmr_sib <- read_dmr(file.path(params$sib_dir, "DMR_CASESVSSIBLINGS_hg38.csv"))
+
+get_dmr <- function(tbl, chr, target) {
+  r <- tbl[tbl$seqnames == chr & tbl$start <= target[2] & tbl$end >= target[1], ]
+  if (nrow(r) == 0) NULL else r[which.min(r$HMFDR), ]
+}
+
+locus_data <- function(gene, chr, target, flank = 2500) {
+  cc_r  <- get_dmr(dmr_cc,  chr, target)
+  sib_r <- get_dmr(dmr_sib, chr, target)
+  stopifnot(!is.null(cc_r))
+  win <- c(min(cc_r$start, sib_r$start) - flank, max(cc_r$end, sib_r$end) + flank)
+  pr <- anno |>
+    dplyr::filter(chr == !!chr, pos >= win[1], pos <= win[2], IlmnID %in% rownames(bet)) |>
+    dplyr::arrange(pos)
+  cat(sprintf("%s: %s:%d-%d | DMRcate CpGs = %d | array probes in DMR = %d\n", gene, chr,
+              cc_r$start, cc_r$end, cc_r$no.cpgs, sum(pr$pos >= cc_r$start & pr$pos <= cc_r$end)))
+
+  summ <- tibble::as_tibble(bet[pr$IlmnID, , drop = FALSE], rownames = "IlmnID") |>
+    tidyr::pivot_longer(-IlmnID, names_to = "sample_ID", values_to = "beta") |>
+    dplyr::left_join(pr[, c("IlmnID", "pos")], by = "IlmnID") |>
+    dplyr::left_join(ph[, c("sample_ID", "grp")], by = "sample_ID") |>
+    dplyr::group_by(grp, pos) |>
+    dplyr::summarise(med = median(beta, na.rm = TRUE),
+                     lo  = quantile(beta, 0.25, na.rm = TRUE),
+                     hi  = quantile(beta, 0.75, na.rm = TRUE), .groups = "drop")
+
+  mids <- (head(pr$pos, -1) + tail(pr$pos, -1)) / 2
+  runs <- pr |>
+    dplyr::mutate(x0 = c(pr$pos[1], mids), x1 = c(mids, pr$pos[nrow(pr)]),
+                  run = cumsum(ctx != dplyr::lag(ctx, default = ctx[1]))) |>
+    dplyr::group_by(run, ctx) |>
+    dplyr::summarise(x0 = min(x0), x1 = max(x1), .groups = "drop")
+
+  dmr_df <- data.frame(row = 2, x0 = cc_r$start, x1 = cc_r$end)
+  if (!is.null(sib_r)) dmr_df <- rbind(dmr_df, data.frame(row = 1, x0 = sib_r$start, x1 = sib_r$end))
+
+  dmr_cpg <- pr$IlmnID[pr$pos >= cc_r$start & pr$pos <= cc_r$end]
+  reg <- ph |>
+    dplyr::mutate(beta = colMeans(bet[dmr_cpg, sample_ID, drop = FALSE], na.rm = TRUE)) |>
+    dplyr::select(sample_ID, grp, beta)
+
+  list(gene = gene, chr = chr, win = win, dmr_cc = c(cc_r$start, cc_r$end),
+       summ = summ, pr = pr, runs = runs, dmr_df = dmr_df, reg = reg)
+}
+
+loci <- list(
+  PVT1      = locus_data("PVT1",      "chr8", c(127795595, 127796016)),
+  TNFRSF10B = locus_data("TNFRSF10B", "chr8", c(23067878,  23068965)))
+saveRDS(loci, file.path(params$objects_dir, "locus_data.rds"))
+```
+
+# 4. Figure inputs
+
+```{r persist-figure-objects}
+saveRDS(list(m = m, shared_sig = shared_sig, pw_conc = pw_conc,
+             params = params[c("fdr_thr", "dbeta_thr", "seed")]),
+        file.path(params$objects_dir, "concordance_figure_inputs.rds"))
+```
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```

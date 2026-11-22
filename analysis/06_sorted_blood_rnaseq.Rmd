@@ -1,0 +1,259 @@
+---
+title: "06 · Sorted blood-cell RNA-seq (CD8⁺, CD4⁺, CD14⁺)"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: show
+params:
+  counts_file:  "data/featureCounts_bloodcells/featureCounts_RHH3_gene.txt"
+  coldata_file: "data/featureCounts_bloodcells/coldata_RHH3.txt"
+  strt_well_qc: "data/strt_well_qc.csv"
+  outdir:       "results/deseq2_bloodcells"
+  objects_dir:  "results/objects"
+  fdr_thr: 0.05
+  seed:    123
+---
+
+```{r setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here::here())
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 8, fig.height = 5)
+set.seed(params$seed)
+```
+
+Library RHH3. Well QC as in 05; technical replicates summed per individual and cell type;
+DESeq2 `~ group` per cell type. Sensitivity (CD4⁺, CD8⁺): wells flagged for manual approval
+in the original STRT processing excluded before aggregation.
+
+# 1. Environment
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(DESeq2)
+  library(org.Hs.eg.db)
+  library(clusterProfiler)
+  library(ReactomePA)
+  library(msigdbr)
+  library(ggplot2)
+  library(patchwork)
+  library(dplyr)
+  library(tidyr)
+  library(data.table)
+})
+source("R/plotting_helpers.R")
+
+dir.create(params$outdir,      recursive = TRUE, showWarnings = FALSE)
+dir.create(params$objects_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+# 2. Metadata and counts
+
+```{r load-metadata}
+coldata <- read.delim(params$coldata_file, stringsAsFactors = FALSE)
+# Harmonise the well sheet: strip a cell-type suffix appended to an individual ID,
+# and correct one replicate index
+fixed <- grepl("(CD4|CD8|CD14)\\S*$", coldata$individual)
+coldata$individual <- sub("(CD4|CD8|CD14)\\S*$", "", coldata$individual)
+cat("Individual IDs harmonised:", sum(fixed), "\n")
+coldata$replicate[coldata$well == "RHH3.F6"] <- 1
+print(table(coldata$cell_type, coldata$group))
+```
+
+```{r load-counts}
+counts_raw   <- read.delim(params$counts_file, comment.char = "#", row.names = "Geneid")
+count_matrix <- as.matrix(counts_raw[, 6:ncol(counts_raw)])
+colnames(count_matrix) <- gsub("^X\\..*\\.RHH3\\.", "RHH3.", colnames(count_matrix))
+count_matrix <- count_matrix[!grepl("^ERCC", rownames(count_matrix), ignore.case = TRUE), , drop = FALSE]
+count_matrix <- count_matrix[, coldata$bam, drop = FALSE]
+stopifnot(identical(colnames(count_matrix), coldata$bam))
+```
+
+# 3. Well QC
+
+Exclusion: mapped reads < 1 M, mapping rate < 85%, coding 5′-end rate < 50%.
+
+```{r well-qc}
+qc_thr <- list(mapped_reads = 1e6, mapped_rate = 0.85, coding_5end = 0.50)
+
+strt_qc <- read.csv(params$strt_well_qc, stringsAsFactors = FALSE) %>%
+  dplyr::filter(LIBRARY == "RHH3") %>%
+  dplyr::transmute(bam = paste0("RHH3.", WELL, ".bam"),
+                   MAPPED_READS, MAPPED_RATE, CODING_5END_RATE)
+
+coldata <- coldata %>%
+  dplyr::left_join(strt_qc, by = "bam") %>%
+  dplyr::mutate(
+    qc_pass = MAPPED_READS >= qc_thr$mapped_reads & MAPPED_RATE >= qc_thr$mapped_rate &
+              CODING_5END_RATE >= qc_thr$coding_5end,
+    qc_reason = dplyr::case_when(
+      MAPPED_READS     < qc_thr$mapped_reads ~ "library size",
+      MAPPED_RATE      < qc_thr$mapped_rate  ~ "mapping rate",
+      CODING_5END_RATE < qc_thr$coding_5end  ~ "5' capture",
+      TRUE ~ "pass"))
+stopifnot(!any(is.na(coldata$qc_pass)))
+print(table(cell_type = coldata$cell_type, reason = coldata$qc_reason))
+write.csv(coldata[, intersect(c("individual", "group", "cell_type", "well", "qc_reason", "force_approval"),
+                              names(coldata))],
+          file.path(params$outdir, "blood_wells_qc.csv"), row.names = FALSE)
+```
+
+## Figure S8B
+
+```{r figS8B, fig.width=7.1, fig.height=3}
+qc_long <- coldata %>%
+  dplyr::transmute(cell_type, group, qc_pass,
+                   `Mapped reads (M)`       = MAPPED_READS / 1e6,
+                   `Mapping rate (%)`       = MAPPED_RATE * 100,
+                   `Coding 5'-end rate (%)` = CODING_5END_RATE * 100) %>%
+  tidyr::pivot_longer(-c(cell_type, group, qc_pass), names_to = "metric", values_to = "value")
+thr_df <- data.frame(metric = c("Mapped reads (M)", "Mapping rate (%)", "Coding 5'-end rate (%)"),
+                     thr = c(qc_thr$mapped_reads / 1e6, qc_thr$mapped_rate * 100,
+                             qc_thr$coding_5end * 100))
+p_qc <- ggplot(qc_long, aes(cell_type, value, colour = group, shape = qc_pass)) +
+  geom_hline(data = thr_df, aes(yintercept = thr), linetype = "dashed", colour = "grey40") +
+  geom_point(position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.6,
+                                             seed = params$seed), size = 1) +
+  facet_wrap(~ metric, scales = "free_y") +
+  scale_colour_manual(values = c(CONTROL = group_colors[["control"]], CASE = group_colors[["patient"]]),
+                      labels = c(CONTROL = "Control", CASE = "Patient"), name = NULL) +
+  scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 1),
+                     labels = c(`TRUE` = "kept", `FALSE` = "excluded"), name = NULL) +
+  labs(x = NULL, y = NULL) +
+  theme_pub() + theme(legend.position = "bottom")
+print(p_qc)
+save_pub(p_qc, file.path(params$outdir, "FigS8B_blood_well_QC.pdf"), width = 170, height = 70)
+```
+
+```{r qc-filter}
+coldata      <- dplyr::filter(coldata, qc_pass)
+count_matrix <- count_matrix[, coldata$bam, drop = FALSE]
+stopifnot(identical(colnames(count_matrix), coldata$bam))
+coldata %>% dplyr::distinct(cell_type, group, individual) %>% dplyr::count(cell_type, group)
+```
+
+# 4. Aggregate technical replicates
+
+```{r aggregate}
+coldata$agg_id <- factor(paste(coldata$individual, coldata$cell_type, sep = "_"))
+rownames(coldata) <- coldata$bam
+
+dds_wells <- DESeqDataSetFromMatrix(count_matrix, coldata, design = ~ group)
+dds_collapsed <- collapseReplicates(dds_wells, groupby = dds_wells$agg_id,
+                                    run = dds_wells$individual)
+
+# Sensitivity set: flagged wells removed before collapsing
+flagged <- as.logical(dds_wells$force_approval); flagged[is.na(flagged)] <- FALSE
+dds_wells_noflag <- dds_wells[, !flagged]
+dds_collapsed_noflag <- collapseReplicates(dds_wells_noflag,
+                                           groupby = droplevels(dds_wells_noflag$agg_id),
+                                           run = dds_wells_noflag$individual)
+cat("Wells:", ncol(dds_wells), "| flagged:", sum(flagged),
+    "| aggregated samples:", ncol(dds_collapsed), "\n")
+print(table(dds_collapsed$cell_type, dds_collapsed$group))
+```
+
+# 5. Differential expression (Table S14)
+
+```{r deseq2}
+run_deseq2_celltype <- function(ct, dds_obj, label = ct) {
+  dds_ct <- dds_obj[, dds_obj$cell_type == ct]
+  dds_ct <- DESeq(dds_ct[rowSums(counts(dds_ct) >= 10) >= 3, ])
+  res    <- results(dds_ct, contrast = c("group", "CASE", "CONTROL"), alpha = params$fdr_thr)
+
+  res_df <- as.data.frame(res)
+  res_df$gene_id           <- rownames(res_df)
+  res_df$gene_id_noversion <- sub("\\..*", "", res_df$gene_id)
+  res_df$symbol    <- mapIds(org.Hs.eg.db, res_df$gene_id_noversion, "SYMBOL",   "ENSEMBL", multiVals = "first")
+  res_df$entrez_id <- mapIds(org.Hs.eg.db, res_df$gene_id_noversion, "ENTREZID", "ENSEMBL", multiVals = "first")
+  res_df$label     <- ifelse(is.na(res_df$symbol), res_df$gene_id_noversion, res_df$symbol)
+  res_df$cell_type <- ct
+  fwrite(res_df, file.path(params$outdir, sprintf("DESeq2_RHH3_%s_annotated.csv", label)))
+  list(dds = dds_ct, res = res, res_df = res_df)
+}
+
+results_list <- list(
+  CD14            = run_deseq2_celltype("CD14", dds_collapsed),
+  CD4             = run_deseq2_celltype("CD4",  dds_collapsed),
+  CD8             = run_deseq2_celltype("CD8",  dds_collapsed),
+  CD8_sensitivity = run_deseq2_celltype("CD8",  dds_collapsed_noflag, "CD8_sensitivity"),
+  CD4_sensitivity = run_deseq2_celltype("CD4",  dds_collapsed_noflag, "CD4_sensitivity"))
+
+summary_df <- do.call(rbind, lapply(names(results_list), function(nm) {
+  r <- results_list[[nm]]$res_df
+  data.frame(analysis = nm,
+             n_samples  = ncol(results_list[[nm]]$dds),
+             genes_tested = nrow(r),
+             DE_up   = sum(r$padj < params$fdr_thr & r$log2FoldChange > 0, na.rm = TRUE),
+             DE_down = sum(r$padj < params$fdr_thr & r$log2FoldChange < 0, na.rm = TRUE))
+}))
+knitr::kable(summary_df)
+fwrite(summary_df, file.path(params$outdir, "analysis_summary.csv"))
+```
+
+# 6. PCA per cell type
+
+```{r pca-per-celltype, fig.width=10, fig.height=3.5}
+make_pca <- function(ct) {
+  pd <- DESeq2::plotPCA(DESeq2::vst(results_list[[ct]]$dds, blind = TRUE),
+                        intgroup = "group", returnData = TRUE)
+  pv <- round(100 * attr(pd, "percentVar"))
+  ggplot(pd, aes(PC1, PC2, colour = group)) +
+    geom_point(size = 2) +
+    scale_colour_manual(values = c(CONTROL = group_colors[["control"]],
+                                   CASE    = group_colors[["patient"]])) +
+    labs(x = paste0("PC1 (", pv[1], "%)"), y = paste0("PC2 (", pv[2], "%)"), title = ct) +
+    theme_pub()
+}
+wrap_plots(lapply(c("CD14", "CD4", "CD8"), make_pca), nrow = 1, guides = "collect")
+```
+
+# 7. Ranked GSEA (Tables S15–S16)
+
+Rank: sign(log2FC) × −log10(P).
+
+```{r gsea}
+hallmark_msig <- msigdbr(species = "Homo sapiens", category = "H") %>%
+  dplyr::select(gs_name, entrez_gene) %>% as.data.frame()
+
+save_gsea <- function(x, ct, prefix, readable = FALSE) {
+  if (readable && nrow(as.data.frame(x))) x <- setReadable(x, org.Hs.eg.db, "ENTREZID")
+  df <- as.data.frame(x)
+  cat(sprintf("  %-9s %-5s significant sets: %d\n", prefix, ct, nrow(df)))
+  if (nrow(df)) fwrite(df, file.path(params$outdir, sprintf("GSEA_%s_%s.csv", prefix, ct)))
+}
+
+set.seed(params$seed)
+for (ct in c("CD14", "CD4", "CD8")) {
+  gl_df <- results_list[[ct]]$res_df %>%
+    dplyr::filter(!is.na(entrez_id), !is.na(pvalue), !is.na(log2FoldChange)) %>%
+    dplyr::mutate(rank = sign(log2FoldChange) * -log10(pvalue)) %>%
+    dplyr::distinct(entrez_id, .keep_all = TRUE)
+  gl <- sort(setNames(gl_df$rank, gl_df$entrez_id), decreasing = TRUE)
+  args <- list(minGSSize = 15, maxGSSize = 500, pvalueCutoff = 0.05, verbose = FALSE)
+
+  tryCatch(save_gsea(do.call(gseGO, c(list(gl, OrgDb = org.Hs.eg.db, ont = "BP"), args)),
+                     ct, "GO_BP"), error = function(e) cat("  GO:BP failed:", conditionMessage(e), "\n"))
+  tryCatch(save_gsea(do.call(gseKEGG, c(list(gl, organism = "hsa"), args)),
+                     ct, "KEGG", readable = TRUE), error = function(e) cat("  KEGG failed:", conditionMessage(e), "\n"))
+  tryCatch(save_gsea(do.call(gsePathway, c(list(gl, organism = "human"), args)),
+                     ct, "Reactome", readable = TRUE), error = function(e) cat("  Reactome failed:", conditionMessage(e), "\n"))
+  tryCatch(save_gsea(do.call(GSEA, c(list(gl, TERM2GENE = hallmark_msig), args)),
+                     ct, "Hallmark"), error = function(e) cat("  Hallmark failed:", conditionMessage(e), "\n"))
+}
+```
+
+# 8. Figure inputs
+
+```{r persist-figure-objects}
+saveRDS(list(results_list = lapply(results_list, `[[`, "res_df"),
+             summary_df = summary_df, params = params[c("fdr_thr", "seed")]),
+        file.path(params$objects_dir, "blood_figure_inputs.rds"))
+```
+
+# Session info
+
+```{r session}
+sessionInfo()
+```

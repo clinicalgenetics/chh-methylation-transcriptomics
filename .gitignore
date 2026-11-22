@@ -1,0 +1,25 @@
+# Data and outputs are not distributed
+data/
+results/
+
+# R / RStudio
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+*_cache/
+*_files/
+analysis/*.html
+renv/library/
+renv/staging/
+
+# OS
+.DS_Store
+Thumbs.db
+._*
+~$*
+
+# Local helper files
+resume.R
+render.log
+*.log

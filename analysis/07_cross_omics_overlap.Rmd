@@ -1,0 +1,229 @@
+---
+title: "07 · Methylation–expression integration"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: show
+params:
+  meth_dmp:      "results/DMA_cases_controls/DMP_patientVScontrols_BACON_anno.csv"
+  meth_prom:     "results/DMA_cases_controls/DMProm_patientVScontrols_BACON_anno.csv"
+  meth_hallmark: "results/DMA_cases_controls/methylGSA_Hallmark_casecontrol.csv"
+  meth_go:       "results/DMA_cases_controls/methylGSA_GO_casecontrol.csv"
+  rna_fib:       "results/rnaseq_fib_output/DESeq2_welllevel_PRIMARY_annotated.csv"
+  rna_cd8:       "results/deseq2_bloodcells/DESeq2_RHH3_CD8_annotated.csv"
+  rna_cd4:       "results/deseq2_bloodcells/DESeq2_RHH3_CD4_annotated.csv"
+  hm_fib:        "results/rnaseq_fib_output/GSEA_Hallmark_RNAseq.csv"
+  hm_cd8:        "results/deseq2_bloodcells/GSEA_Hallmark_CD8.csv"
+  hm_cd4:        "results/deseq2_bloodcells/GSEA_Hallmark_CD4.csv"
+  go_fib:        "results/rnaseq_fib_output/GSEA_GO_BP.csv"
+  go_cd8:        "results/deseq2_bloodcells/GSEA_GO_BP_CD8.csv"
+  go_cd4:        "results/deseq2_bloodcells/GSEA_GO_BP_CD4.csv"
+  outdir:        "results/concordance_omics"
+  objects_dir:   "results/objects"
+  fdr_thr:       0.05
+  use_dbeta_gate: TRUE
+  dbeta_thr:     0.02
+  min_concordance_n: 10
+  blood_contexts: !r c("cd8", "cd4")
+---
+
+```{r setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here::here())
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+Methylation: case–control, BACON-calibrated. Gene unit: most significant CpG per gene.
+Directional testing is restricted to promoter units and run only when ≥ `min_concordance_n`
+genes are significant in both layers.
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(data.table); library(dplyr); library(tidyr)
+})
+dir.create(params$outdir,      recursive = TRUE, showWarnings = FALSE)
+dir.create(params$objects_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+# 1. Gene-level overlap (Table S20)
+
+```{r meth-gene-hits}
+dmp <- fread(params$meth_dmp, data.table = FALSE)
+
+dmp_long <- dmp %>%
+  dplyr::transmute(probe = V1, gene_field = Gene_Illumina_anno,
+                   fdr = adj.P.Val.bacon, dbeta = beta.difference) %>%
+  tidyr::separate_rows(gene_field, sep = ";") %>%
+  dplyr::filter(gene_field != "" & !is.na(gene_field)) %>%
+  dplyr::distinct(probe, gene_field, .keep_all = TRUE)
+
+gene_meth <- dmp_long %>%
+  dplyr::group_by(gene = gene_field) %>%
+  dplyr::slice_min(fdr, n = 1, with_ties = FALSE) %>%
+  dplyr::ungroup() %>%
+  dplyr::transmute(gene, probe, rep_fdr = fdr, rep_dbeta = dbeta) %>%
+  dplyr::mutate(sig_meth = rep_fdr < params$fdr_thr &
+                  (!params$use_dbeta_gate | abs(rep_dbeta) >= params$dbeta_thr))
+
+cat("Annotated genes:", nrow(gene_meth), "| methylation hit genes:", sum(gene_meth$sig_meth), "\n")
+```
+
+```{r rna-gene-hits}
+read_rna <- function(path) {
+  fread(path, data.table = FALSE) %>%
+    dplyr::filter(!is.na(symbol), symbol != "", !is.na(padj), !is.na(log2FoldChange)) %>%
+    dplyr::select(symbol, padj, log2FoldChange) %>%
+    dplyr::group_by(symbol) %>% dplyr::slice_min(padj, n = 1, with_ties = FALSE) %>%
+    dplyr::ungroup()
+}
+rna_de <- list(fib = read_rna(params$rna_fib),
+               cd8 = read_rna(params$rna_cd8),
+               cd4 = read_rna(params$rna_cd4))
+```
+
+```{r gene-overlap}
+gene_overlap <- function(rna_df, label) {
+  j <- dplyr::inner_join(gene_meth, rna_df, by = c("gene" = "symbol")) %>%
+    dplyr::mutate(sig_rna = padj < params$fdr_thr)
+  a <- sum(j$sig_meth & j$sig_rna);  b <- sum(!j$sig_meth & j$sig_rna)
+  c <- sum(j$sig_meth & !j$sig_rna); d <- sum(!j$sig_meth & !j$sig_rna)
+  ft <- fisher.test(matrix(c(a, c, b, d), nrow = 2), alternative = "greater")
+  list(
+    summary = data.frame(context = label, universe = nrow(j), meth_hits = a + c,
+                         rna_hits = a + b, both = a,
+                         odds_ratio = round(unname(ft$estimate), 2), p_value = signif(ft$p.value, 3)),
+    shared = j %>% dplyr::filter(sig_meth & sig_rna) %>%
+      dplyr::transmute(context = label, gene, probe, rep_fdr_meth = rep_fdr,
+                       rep_dbeta_meth = rep_dbeta, padj_rna = padj) %>%
+      dplyr::arrange(padj_rna))
+}
+res <- setNames(lapply(names(rna_de), function(nm) gene_overlap(rna_de[[nm]], nm)), names(rna_de))
+gene_summary <- do.call(rbind, lapply(res, `[[`, "summary"))
+shared_genes <- do.call(rbind, lapply(res, `[[`, "shared"))
+
+knitr::kable(gene_summary)
+fwrite(gene_summary, file.path(params$outdir, "gene_hit_overlap_summary.csv"))
+fwrite(shared_genes, file.path(params$outdir, "shared_genes_per_context.csv"))
+```
+
+# 2. Gene-set overlap (Table S20)
+
+```{r load-pathway}
+read_enrich <- function(path, label) {
+  df <- fread(path, data.table = FALSE)
+  if (!"padj" %in% names(df)) df$padj <- df$p.adjust
+  if (!"Description" %in% names(df)) df$Description <- df$ID
+  setNames(df[, c("ID", "Description", "padj")], c("ID", "Description", paste0("padj_", label)))
+}
+meth_hm <- read_enrich(params$meth_hallmark, "meth")
+meth_go <- read_enrich(params$meth_go,       "meth")
+rna_hm  <- list(fib = read_enrich(params$hm_fib, "fib"), cd8 = read_enrich(params$hm_cd8, "cd8"),
+                cd4 = read_enrich(params$hm_cd4, "cd4"))
+rna_go  <- list(fib = read_enrich(params$go_fib, "fib"), cd8 = read_enrich(params$go_cd8, "cd8"),
+                cd4 = read_enrich(params$go_cd4, "cd4"))
+```
+
+```{r pathway-overlap}
+pathway_overlap <- function(meth_df, rna_df, label, prefix_strip) {
+  m <- dplyr::inner_join(meth_df, dplyr::select(rna_df, -Description), by = "ID")
+  meth_sig <- m$padj_meth < params$fdr_thr
+  rna_sig  <- m[[paste0("padj_", label)]] < params$fdr_thr
+  keep <- meth_sig & rna_sig
+  list(
+    summary = data.frame(context = label, n_shared_universe = nrow(m),
+                         meth_sets = sum(meth_sig, na.rm = TRUE),
+                         rna_sets  = sum(rna_sig,  na.rm = TRUE),
+                         both      = sum(keep, na.rm = TRUE)),
+    shared = data.frame(context   = label,
+                        set       = gsub("_", " ", sub(prefix_strip, "", m$Description[keep])),
+                        rna_padj  = m[[paste0("padj_", label)]][keep],
+                        meth_padj = m$padj_meth[keep]))
+}
+hm_res <- lapply(names(rna_hm), function(nm) pathway_overlap(meth_hm, rna_hm[[nm]], nm, "^HALLMARK_"))
+go_res <- lapply(names(rna_go), function(nm) pathway_overlap(meth_go, rna_go[[nm]], nm, "^GO_"))
+
+hm_summary <- do.call(rbind, lapply(hm_res, `[[`, "summary"))
+go_summary <- do.call(rbind, lapply(go_res, `[[`, "summary"))
+hm_shared  <- do.call(rbind, lapply(hm_res, `[[`, "shared"))
+go_shared  <- do.call(rbind, lapply(go_res, `[[`, "shared"))
+
+knitr::kable(hm_summary, caption = "Hallmark")
+knitr::kable(go_summary, caption = "GO:BP")
+fwrite(hm_summary, file.path(params$outdir, "hallmark_overlap_summary.csv"))
+fwrite(go_summary, file.path(params$outdir, "GO_overlap_summary.csv"))
+fwrite(hm_shared,  file.path(params$outdir, "hallmark_shared_sets.csv"))
+fwrite(go_shared,  file.path(params$outdir, "GO_shared_sets.csv"))
+```
+
+# 3. Promoter-level directional concordance (Table S21)
+
+Concordant: promoter hypermethylation with down-regulation, or hypomethylation with up-regulation.
+
+```{r promoter-hits}
+prom <- fread(params$meth_prom, data.table = FALSE)
+
+prom_hits <- prom %>%
+  dplyr::filter(!is.na(gene), gene != "", !is.na(beta.difference), !is.na(adj.P.Val.bacon)) %>%
+  dplyr::group_by(gene) %>%
+  dplyr::slice_min(adj.P.Val.bacon, n = 1, with_ties = FALSE) %>%
+  dplyr::ungroup() %>%
+  dplyr::transmute(gene, meth_padj = adj.P.Val.bacon, meth_dbeta = beta.difference,
+                   meth_dir = ifelse(beta.difference > 0, "Hyper", "Hypo")) %>%
+  dplyr::filter(meth_padj < params$fdr_thr,
+                !params$use_dbeta_gate | abs(meth_dbeta) >= params$dbeta_thr)
+
+cat("Significant promoters:", nrow(prom_hits),
+    "(", sum(prom_hits$meth_dir == "Hyper"), "hyper,", sum(prom_hits$meth_dir == "Hypo"), "hypo )\n")
+```
+
+```{r directional-concordance}
+direction_test <- function(rna_df, label) {
+  j <- dplyr::inner_join(prom_hits, rna_df, by = c("gene" = "symbol")) %>%
+    dplyr::filter(padj < params$fdr_thr) %>%
+    dplyr::mutate(rna_dir    = ifelse(log2FoldChange > 0, "Up", "Down"),
+                  concordant = (meth_dir == "Hyper" & rna_dir == "Down") |
+                               (meth_dir == "Hypo"  & rna_dir == "Up"))
+  n <- nrow(j)
+  out <- data.frame(context = label, n_dual_sig = n, n_concordant = sum(j$concordant),
+                    pct_concordant = if (n) round(100 * mean(j$concordant), 1) else NA_real_,
+                    tissue_match = label %in% params$blood_contexts,
+                    odds_ratio = NA_real_, fisher_p = NA_real_, binom_p = NA_real_, tested = FALSE)
+  if (n >= params$min_concordance_n) {
+    tab <- table(factor(j$meth_dir, levels = c("Hyper", "Hypo")),
+                 factor(j$rna_dir,  levels = c("Down", "Up")))
+    ft <- fisher.test(tab)
+    out$odds_ratio <- round(unname(ft$estimate), 2)
+    out$fisher_p   <- signif(ft$p.value, 3)
+    out$binom_p    <- signif(binom.test(sum(j$concordant), n, p = 0.5)$p.value, 3)
+    out$tested     <- TRUE
+  }
+  list(summary = out, genes = dplyr::mutate(j, context = label))
+}
+dir_res <- lapply(names(rna_de), function(nm) direction_test(rna_de[[nm]], nm))
+
+dir_summary <- do.call(rbind, lapply(dir_res, `[[`, "summary"))
+concordance_genes <- do.call(rbind, lapply(dir_res, `[[`, "genes"))
+knitr::kable(dir_summary)
+
+fwrite(dir_summary,       file.path(params$outdir, "promoter_directional_summary.csv"))
+fwrite(concordance_genes, file.path(params$outdir, "promoter_directional_genes.csv"))
+```
+
+# 4. Figure inputs
+
+```{r persist-figure-objects}
+saveRDS(list(shared_genes = shared_genes, gene_summary = gene_summary,
+             hm_shared = hm_shared, go_shared = go_shared,
+             dir_summary = dir_summary, concordance_genes = concordance_genes,
+             prom_hits = prom_hits,
+             params = params[c("fdr_thr", "dbeta_thr", "use_dbeta_gate",
+                               "min_concordance_n", "blood_contexts")]),
+        file.path(params$objects_dir, "omics_figure_inputs.rds"))
+```
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```

@@ -1,0 +1,323 @@
+---
+title: "05 · Fibroblast RNA-seq re-analysis (ENA PRJEB23608)"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: show
+params:
+  counts_file:         "data/rnaseq_fib_feature_count/featureCounts_gene.txt"
+  strt_well_qc:        "data/strt_well_qc.csv"
+  strt_sample_design:  "data/strt_sample_design.csv"
+  published_de:        "data/Vakkilainen2019_TableS4.csv"
+  outdir:              "results/rnaseq_fib_output"
+  objects_dir:         "results/objects"
+  fdr_thr: 0.05
+  seed:    123
+---
+
+```{r setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here::here())
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 8, fig.height = 5)
+set.seed(params$seed)
+```
+
+Primary model: all QC-passed wells, `~ group`. Sensitivity: counts summed per individual
+(5 vs 5), with and without passage-5 wells.
+
+# 1. Environment
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(DESeq2)
+  library(org.Hs.eg.db)
+  library(clusterProfiler)
+  library(ReactomePA)
+  library(msigdbr)
+  library(ggplot2)
+  library(dplyr)
+  library(tidyr)
+  library(data.table)
+})
+source("R/plotting_helpers.R")
+
+dir.create(params$outdir,      recursive = TRUE, showWarnings = FALSE)
+dir.create(params$objects_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+# 2. Well metadata and QC
+
+Library RHH2. Exclusion: mapped reads < 1 M, mapping rate < 85%, coding 5′-end rate < 50%.
+
+```{r metadata}
+fib_qc <- read.csv(params$strt_well_qc, stringsAsFactors = FALSE) %>%
+  dplyr::filter(LIBRARY == "RHH2") %>%
+  dplyr::select(LIBRARY, WELL, MAPPED_READS, MAPPED_RATE, CODING_5END_RATE)
+
+fib_all <- read.csv(params$strt_sample_design, stringsAsFactors = FALSE) %>%
+  dplyr::filter(LIBRARY == "RHH2") %>%
+  dplyr::select(LIBRARY, WELL, NAME, PASSAGE) %>%
+  dplyr::left_join(fib_qc, by = c("LIBRARY", "WELL")) %>%
+  dplyr::mutate(
+    has_name   = !is.na(NAME) & NAME != "" & NAME != "NA",
+    individual = ifelse(has_name, NAME, NA_character_),
+    passage    = ifelse(has_name, PASSAGE, NA_character_),
+    group      = dplyr::case_when(grepl("^CASE", individual) ~ "CASE",
+                                  grepl("^CTRL", individual) ~ "CONTROL"))
+```
+
+```{r well-qc}
+qc_thr <- list(mapped_reads = 1e6, mapped_rate = 0.85, coding_5end = 0.50)
+
+fib_all <- fib_all %>% dplyr::mutate(
+  qc_pass = has_name & MAPPED_READS >= qc_thr$mapped_reads &
+            MAPPED_RATE >= qc_thr$mapped_rate & CODING_5END_RATE >= qc_thr$coding_5end,
+  qc_reason = dplyr::case_when(
+    !has_name                                ~ "empty well",
+    MAPPED_READS     < qc_thr$mapped_reads   ~ "library size",
+    MAPPED_RATE      < qc_thr$mapped_rate    ~ "mapping rate",
+    CODING_5END_RATE < qc_thr$coding_5end    ~ "5' capture",
+    TRUE                                     ~ "pass"))
+
+print(table(fib_all$qc_reason))
+fib_all %>% dplyr::filter(has_name, !qc_pass %in% TRUE) %>%
+  dplyr::select(WELL, group, passage, MAPPED_READS, MAPPED_RATE, CODING_5END_RATE, qc_reason)
+
+write.csv(dplyr::filter(fib_all, has_name),
+          file.path(params$outdir, "fibroblast_metadata_full_qc.csv"), row.names = FALSE)
+```
+
+## Figure S8A
+
+```{r figS8A, fig.width=7.1, fig.height=3}
+qc_long <- fib_all %>%
+  dplyr::filter(has_name) %>%
+  dplyr::transmute(WELL, group, qc_pass,
+                   `Mapped reads (M)`       = MAPPED_READS / 1e6,
+                   `Mapping rate (%)`       = MAPPED_RATE * 100,
+                   `Coding 5'-end rate (%)` = CODING_5END_RATE * 100) %>%
+  tidyr::pivot_longer(-c(WELL, group, qc_pass), names_to = "metric", values_to = "value")
+thr_df <- data.frame(metric = c("Mapped reads (M)", "Mapping rate (%)", "Coding 5'-end rate (%)"),
+                     thr = c(qc_thr$mapped_reads / 1e6, qc_thr$mapped_rate * 100,
+                             qc_thr$coding_5end * 100))
+p_qc <- ggplot(qc_long, aes(group, value, colour = group, shape = qc_pass)) +
+  geom_hline(data = thr_df, aes(yintercept = thr), linetype = "dashed", colour = "grey40") +
+  geom_point(position = position_jitter(width = 0.15, height = 0, seed = params$seed), size = 1.2) +
+  facet_wrap(~ metric, scales = "free_y") +
+  scale_colour_manual(values = c(CONTROL = group_colors[["control"]],
+                                 CASE    = group_colors[["patient"]]), guide = "none") +
+  scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 1),
+                     labels = c(`TRUE` = "kept", `FALSE` = "excluded"), name = NULL) +
+  labs(x = NULL, y = NULL) +
+  theme_pub() + theme(legend.position = "bottom")
+print(p_qc)
+save_pub(p_qc, file.path(params$outdir, "FigS8A_fibroblast_well_QC.pdf"), width = 170, height = 70)
+```
+
+# 3. Counts
+
+```{r load-featurecounts}
+counts_raw   <- read.delim(params$counts_file, comment.char = "#", row.names = "Geneid")
+count_matrix <- as.matrix(counts_raw[, 6:ncol(counts_raw)])
+colnames(count_matrix) <- gsub("^input\\.", "", gsub("^.*\\/", "", colnames(count_matrix)))
+
+drop <- grepl("^ERCC|^RIBO", rownames(count_matrix), ignore.case = TRUE)
+count_matrix <- count_matrix[!drop, , drop = FALSE]
+
+meta_qc <- fib_all %>% dplyr::filter(qc_pass %in% TRUE) %>%
+  dplyr::mutate(bam_file = paste0("RHH2.", WELL, ".bam"))
+cat("QC-passed wells without deposited counts:",
+    length(setdiff(meta_qc$bam_file, colnames(count_matrix))), "\n")
+
+keep_wells   <- meta_qc$bam_file[meta_qc$bam_file %in% colnames(count_matrix)]
+count_matrix <- count_matrix[, keep_wells, drop = FALSE]
+meta_qc      <- meta_qc[match(keep_wells, meta_qc$bam_file), ]
+stopifnot(identical(colnames(count_matrix), meta_qc$bam_file))
+
+cat("Analysed wells:", nrow(meta_qc), "\n")
+write.csv(meta_qc[, c("individual", "group", "passage", "WELL")],
+          file.path(params$outdir, "fibroblast_wells_analysed.csv"), row.names = FALSE)
+meta_qc %>% dplyr::count(group, individual, name = "n_wells")
+```
+
+# 4. Differential expression
+
+## Primary: well level
+
+```{r model-well}
+meta_well <- meta_qc
+rownames(meta_well) <- meta_well$bam_file
+meta_well$group <- factor(meta_well$group, levels = c("CONTROL", "CASE"))
+
+dds_well <- DESeqDataSetFromMatrix(count_matrix, meta_well, design = ~ group)
+dds_well <- DESeq(dds_well[rowSums(counts(dds_well) >= 10) >= 3, ])
+res_well <- results(dds_well, contrast = c("group", "CASE", "CONTROL"), alpha = params$fdr_thr)
+summary(res_well)
+```
+
+## Sensitivity: per individual, with and without passage 5
+
+```{r model-aggregated}
+aggregate_by_individual <- function(count_mat, metadata) {
+  inds <- unique(metadata$individual)
+  agg  <- sapply(inds, function(ind)
+    rowSums(count_mat[, metadata$bam_file[metadata$individual == ind], drop = FALSE]))
+  rownames(agg) <- rownames(count_mat)
+  meta_agg <- metadata %>%
+    dplyr::group_by(individual, group) %>%
+    dplyr::summarise(n_wells = dplyr::n(), .groups = "drop") %>%
+    dplyr::mutate(group = factor(group, levels = c("CONTROL", "CASE"))) %>%
+    as.data.frame()
+  rownames(meta_agg) <- meta_agg$individual
+  list(counts = agg[, meta_agg$individual, drop = FALSE], meta = meta_agg)
+}
+
+run_deseq2 <- function(agg) {
+  dds <- DESeqDataSetFromMatrix(round(agg$counts), agg$meta, design = ~ group)
+  dds <- DESeq(dds[rowSums(counts(dds) >= 10) >= 3, ])
+  res <- results(dds, contrast = c("group", "CASE", "CONTROL"), alpha = params$fdr_thr)
+  summary(res)
+  list(dds = dds, res = res)
+}
+
+m2 <- run_deseq2(aggregate_by_individual(count_matrix, meta_qc))
+
+meta_no_p5 <- dplyr::filter(meta_qc, passage != "P5")
+m2_noP5 <- run_deseq2(aggregate_by_individual(count_matrix[, meta_no_p5$bam_file, drop = FALSE],
+                                              meta_no_p5))
+```
+
+## Annotation (Table S17)
+
+```{r annotate}
+annotate_results <- function(res_obj) {
+  df <- as.data.frame(res_obj)
+  df$gene_id           <- rownames(df)
+  df$gene_id_noversion <- sub("\\..*", "", df$gene_id)
+  map <- function(col) mapIds(org.Hs.eg.db, df$gene_id_noversion, col, "ENSEMBL", multiVals = "first")
+  df$symbol    <- map("SYMBOL")
+  df$gene_name <- map("GENENAME")
+  df$entrez_id <- map("ENTREZID")
+  df$label     <- ifelse(is.na(df$symbol), df$gene_id_noversion, df$symbol)
+  df
+}
+res_primary  <- annotate_results(res_well)
+res_agg      <- annotate_results(m2$res)
+res_agg_noP5 <- annotate_results(m2_noP5$res)
+
+write.csv(res_primary,  file.path(params$outdir, "DESeq2_welllevel_PRIMARY_annotated.csv"), row.names = FALSE)
+write.csv(res_agg,      file.path(params$outdir, "DESeq2_aggregated_annotated.csv"),        row.names = FALSE)
+write.csv(res_agg_noP5, file.path(params$outdir, "DESeq2_aggregated_noP5_annotated.csv"),   row.names = FALSE)
+```
+
+```{r model-agreement}
+lfc_rho <- function(a, b) {
+  j <- intersect(rownames(a), rownames(b))
+  cor(a[j, "log2FoldChange"], b[j, "log2FoldChange"], use = "pairwise.complete.obs", method = "spearman")
+}
+rho <- lfc_rho(res_primary, res_agg)
+knitr::kable(data.frame(
+  model = c("Well level (primary)", "Per individual", "Per individual, no P5"),
+  DE_FDR = c(sum(res_primary$padj  < params$fdr_thr, na.rm = TRUE),
+             sum(res_agg$padj      < params$fdr_thr, na.rm = TRUE),
+             sum(res_agg_noP5$padj < params$fdr_thr, na.rm = TRUE)),
+  LFC_rho_vs_previous = c(NA, round(rho, 3), round(lfc_rho(res_agg, res_agg_noP5), 3))))
+```
+
+## Comparison with the published gene list
+
+```{r published-comparison}
+orig <- read.csv(params$published_de, stringsAsFactors = FALSE)
+orig$direction     <- tolower(trimws(orig$direction))
+orig$entrez_geneID <- as.character(orig$entrez_geneID)
+res_primary$entrez_id <- as.character(res_primary$entrez_id)
+
+rep_tab <- orig %>%
+  dplyr::select(orig_symbol = Gene, entrez_geneID, orig_dir = direction) %>%
+  dplyr::left_join(res_primary %>% dplyr::filter(!is.na(entrez_id)) %>%
+                     dplyr::select(entrez_id, symbol, log2FoldChange, pvalue, padj),
+                   by = c("entrez_geneID" = "entrez_id")) %>%
+  dplyr::mutate(detected       = !is.na(log2FoldChange),
+                sig_reanalysis = !is.na(padj) & padj < params$fdr_thr,
+                reanalysis_dir = ifelse(is.na(log2FoldChange), NA,
+                                        ifelse(log2FoldChange > 0, "up", "down")),
+                concordant     = !is.na(reanalysis_dir) & reanalysis_dir == orig_dir)
+
+knitr::kable(data.frame(published = nrow(orig), detected = sum(rep_tab$detected),
+                        concordant = sum(rep_tab$concordant),
+                        FDR_significant = sum(rep_tab$sig_reanalysis)))
+write.csv(rep_tab, file.path(params$outdir, "replication_vs_Vakkilainen_S4.csv"), row.names = FALSE)
+```
+
+# 5. CDKN1A and RMRP per well (Figure 4B)
+
+```{r vst-table}
+vsd_mat <- assay(DESeq2::vst(dds_well, blind = TRUE))
+find_row <- function(sym) {
+  ens <- sub("\\..*", "", res_primary$gene_id[which(res_primary$symbol == sym)[1]])
+  grep(paste0("^", ens, "(\\.|$)"), rownames(vsd_mat))[1]
+}
+gene_vsd <- data.frame(bam_file   = colnames(vsd_mat),
+                       CDKN1A_vsd = as.numeric(vsd_mat[find_row("CDKN1A"), ]),
+                       RMRP_vsd   = as.numeric(vsd_mat[find_row("RMRP"), ])) %>%
+  dplyr::left_join(meta_qc %>% dplyr::select(bam_file, individual, group, passage), by = "bam_file") %>%
+  dplyr::arrange(group, individual, passage)
+write.csv(gene_vsd, file.path(params$outdir, "CDKN1A_RMRP_VST_values.csv"), row.names = FALSE)
+```
+
+# 6. Ranked GSEA (Tables S18–S19)
+
+Rank: sign(log2FC) × −log10(P), primary model.
+
+```{r gsea}
+gsea_df <- res_primary %>%
+  dplyr::filter(!is.na(entrez_id), !is.na(pvalue), !is.na(log2FoldChange)) %>%
+  dplyr::mutate(rank = sign(log2FoldChange) * -log10(pvalue)) %>%
+  dplyr::distinct(entrez_id, .keep_all = TRUE)
+gl <- sort(setNames(gsea_df$rank, gsea_df$entrez_id), decreasing = TRUE)
+cat("Ranked genes:", length(gl), "\n")
+
+hm <- msigdbr(species = "Homo sapiens", category = "H") %>%
+  dplyr::select(gs_name, entrez_gene) %>% as.data.frame()
+
+set.seed(params$seed)
+
+gsea_go    <- gseGO(gl, OrgDb = org.Hs.eg.db, ont = "BP", minGSSize = 15, maxGSSize = 500,
+                    pvalueCutoff = 0.05, verbose = FALSE)
+gsea_kegg  <- gseKEGG(gl, organism = "hsa", minGSSize = 15, maxGSSize = 500,
+                      pvalueCutoff = 0.05, verbose = FALSE)
+gsea_react <- gsePathway(gl, organism = "human", minGSSize = 15, maxGSSize = 500,
+                         pvalueCutoff = 0.05, verbose = FALSE)
+gsea_h     <- GSEA(gl, TERM2GENE = hm, minGSSize = 15, maxGSSize = 500,
+                   pvalueCutoff = 0.05, verbose = FALSE)
+
+readable <- function(x) if (nrow(as.data.frame(x))) setReadable(x, org.Hs.eg.db, "ENTREZID") else x
+go_df    <- as.data.frame(gsea_go)
+kegg_df  <- as.data.frame(readable(gsea_kegg))
+react_df <- as.data.frame(readable(gsea_react))
+h_df     <- as.data.frame(gsea_h)
+
+out <- list(GSEA_GO_BP = go_df, GSEA_KEGG = kegg_df, GSEA_Reactome = react_df,
+            GSEA_Hallmark_RNAseq = h_df)
+for (nm in names(out)) {
+  cat(sprintf("%-22s significant sets: %d\n", nm, nrow(out[[nm]])))
+  if (nrow(out[[nm]])) fwrite(out[[nm]], file.path(params$outdir, paste0(nm, ".csv")))
+}
+```
+
+# 7. Figure inputs
+
+```{r persist-figure-objects}
+saveRDS(list(res_primary = res_primary, res_agg = res_agg, res_agg_noP5 = res_agg_noP5,
+             gene_vsd = gene_vsd, go_df = go_df, h_df = h_df,
+             params = params[c("fdr_thr", "seed")]),
+        file.path(params$objects_dir, "fib_figure_inputs.rds"))
+```
+
+# Session info
+
+```{r session}
+sessionInfo()
+```

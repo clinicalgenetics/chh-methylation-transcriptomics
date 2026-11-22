@@ -1,0 +1,447 @@
+---
+title: "03 · Differential methylation: patients vs siblings"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: show
+params:
+  input_dir:    "results"
+  output_dir:   "results/DMA_cases_siblings"
+  objects_dir:  "results/objects"
+  cellcomp:     "data/cell_type_estimates.csv"
+  sibling_info: "data/case_sibling_info.csv"
+  manifest:     "data/infinium-methylationepic-v-1-0-b5-manifest-file.csv"
+  fdr_thr:      0.05
+  dbeta_thr:    0.02
+  seed:         123
+---
+
+```{r setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here::here())
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      dev = "ragg_png", dpi = 150, fig.width = 7.09, fig.height = 4.7,
+                      cache = FALSE)
+set.seed(params$seed)
+```
+
+Significant DMP / promoter: FDR < `fdr_thr` and |Δβ| ≥ `dbeta_thr`.
+Within-family correlation is modelled with `duplicateCorrelation` (block = kindred).
+
+# 1. Environment
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(data.table)
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(limma)
+  library(lumi)
+  library(impute)
+  library(msigdbr)
+  library(methylGSA)
+  library(org.Hs.eg.db)
+  library(RnBeads)
+  library(DMRcate)
+  library(GenomicRanges)
+  library(rtracklayer)
+})
+source("R/plotting_helpers.R")
+ggplot2::theme_set(theme_pub())
+
+dir.create(params$output_dir,  recursive = TRUE, showWarnings = FALSE)
+dir.create(params$objects_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r local-helpers}
+lambda_gc <- function(p) median(qchisq(p, df = 1, lower.tail = FALSE), na.rm = TRUE) /
+                         qchisq(0.5, df = 1)
+
+run_mrra <- function(pv, label, gs.type = NULL, gs.list = NULL) {
+  res <- if (is.null(gs.list))
+    methylRRA(cpg.pval = pv, method = "GSEA", array.type = "EPIC",
+              GS.type = gs.type, minsize = 10, maxsize = 500)
+  else
+    methylRRA(cpg.pval = pv, method = "GSEA", array.type = "EPIC",
+              GS.list = gs.list, minsize = 10, maxsize = 500)
+  cat(sprintf("  %-9s padj < 0.05: %d\n", label, sum(res$padj < 0.05, na.rm = TRUE)))
+  res
+}
+```
+
+# 2. Data
+
+```{r load-data}
+read_mat <- function(f) {
+  d <- fread(file.path(params$input_dir, f), data.table = FALSE)
+  rownames(d) <- d$V1; d$V1 <- NULL; d
+}
+m_values_fil <- read_mat("m_values_norm_filtered.csv")
+betas_fil    <- read_mat("betas_filter.csv")
+pheno        <- read.csv(file.path(params$input_dir, "pheno_filter.csv"), stringsAsFactors = FALSE)
+stopifnot(!any(duplicated(pheno$sample_ID)))
+sibs <- read.csv(params$sibling_info, stringsAsFactors = FALSE)
+```
+
+```{r subset-groups}
+pheno_an <- pheno %>% dplyr::filter(sample_ID %in% sibs$sample_id)
+idx <- match(pheno_an$sample_ID, sibs$sample_id)
+pheno_an$status         <- sibs$status[idx]
+pheno_an$kindred_number <- sibs$kindred_number[idx]
+pheno_an$rmrp_mutation  <- sibs$rmrp_mutation[idx]
+
+# Number of pathogenic RMRP alleles: patients 2, carrier siblings 1, non-carrier siblings 0
+pheno_an$rmrp_status <- dplyr::case_when(
+  pheno_an$status == "patient" ~ "homozygous",
+  pheno_an$status == "healthy sibling" &
+    grepl("non-carrier", pheno_an$rmrp_mutation, ignore.case = TRUE) ~ "wt",
+  pheno_an$status == "healthy sibling" &
+    grepl("carrier",     pheno_an$rmrp_mutation, ignore.case = TRUE) ~ "carrier",
+  TRUE ~ NA_character_)
+
+m_values_an <- m_values_fil[, pheno_an$sample_ID]
+betas_an    <- betas_fil[,    pheno_an$sample_ID]
+stopifnot(identical(colnames(m_values_an), pheno_an$sample_ID))
+
+cat("Patients:", sum(pheno_an$Group == "patient"),
+    "| siblings:", sum(pheno_an$Group == "healthy sibling"),
+    "| kindreds:", n_distinct(pheno_an$kindred_number), "\n")
+```
+
+```{r cell-composition}
+cell_cols <- c("Bcell", "CD4T", "CD8T", "Mono", "NK")   # Neu = reference
+cellcomp  <- read.csv(params$cellcomp, stringsAsFactors = FALSE)
+celltype_an <- cellcomp[match(pheno_an$sample_ID, cellcomp$Sample_Name), ]
+stopifnot(identical(celltype_an$Sample_Name, pheno_an$sample_ID))
+
+pheno_an <- pheno_an %>%
+  dplyr::mutate(Group = factor(Group), Sex = factor(Sex), Sentrix_ID = factor(Sentrix_ID),
+                kindred_number = factor(kindred_number),
+                Age_at_sampling = as.numeric(Age_at_sampling)) %>%
+  cbind(celltype_an[, cell_cols])
+
+m_mat_an <- as.matrix(m_values_an)
+```
+
+# 3. CpG-level DMPs
+
+```{r dmp}
+design_sib <- model.matrix(~ Group + Sex + Sentrix_ID + Age_at_sampling +
+                             Bcell + CD4T + CD8T + Mono + NK, data = pheno_an)
+corfit <- limma::duplicateCorrelation(m_mat_an, design_sib, block = pheno_an$kindred_number)
+cat("Within-kindred consensus correlation:", round(corfit$consensus, 4), "\n")
+
+fit_sib <- limma::eBayes(limma::lmFit(m_mat_an, design_sib, block = pheno_an$kindred_number,
+                        correlation = corfit$consensus))
+tt_sib  <- limma::topTable(fit_sib, coef = 2, number = Inf, adjust.method = "BH")
+tt_sib$beta.difference <-
+  rowMeans(betas_an[rownames(tt_sib), pheno_an$Group == "patient"]) -
+  rowMeans(betas_an[rownames(tt_sib), pheno_an$Group == "healthy sibling"])
+
+lambda_sib <- lambda_gc(tt_sib$P.Value)
+nsib_fdr  <- sum(tt_sib$adj.P.Val < params$fdr_thr)
+nsib_both <- sum(tt_sib$adj.P.Val < params$fdr_thr &
+                 abs(tt_sib$beta.difference) >= params$dbeta_thr)
+cat(sprintf("lambda = %.3f | DMPs: %d FDR, %d FDR + |dbeta|\n", lambda_sib, nsib_fdr, nsib_both))
+
+fwrite(tt_sib, file.path(params$output_dir, "DMP_patientVSallsiblings.csv"), row.names = TRUE)
+```
+
+## Figure S2D
+
+```{r figS2D-qq, fig.width=3.46, fig.height=2.6}
+p_qq_sib <- qq_pub(tt_sib$P.Value, lambda_sib, "Cases vs siblings", "#C0504D")
+print(p_qq_sib)
+save_pub(p_qq_sib, file.path(params$output_dir, "FigS2D_QQ_casesibling.pdf"),
+         width = 88, height = 70)
+```
+
+## Annotation (Table S4)
+
+```{r annotate-dmp}
+manifest <- fread(params$manifest, skip = 7, data.table = FALSE)
+
+sig_fdr <- tt_sib$adj.P.Val < params$fdr_thr
+tt_sib$diff <- factor(ifelse(sig_fdr & tt_sib$beta.difference > 0, "Hyper",
+                      ifelse(sig_fdr & tt_sib$beta.difference < 0, "Hypo", "No")),
+                      levels = c("Hyper", "Hypo", "No"))
+
+tt_dmp_out <- tt_sib
+m <- match(rownames(tt_dmp_out), manifest$IlmnID)
+tt_dmp_out$gene               <- dplyr::na_if(trimws(sub(";.*", "", manifest$UCSC_RefGene_Name[m])), "")
+tt_dmp_out$Chromosome         <- manifest$CHR_hg38[m]
+tt_dmp_out$Position           <- manifest$Start_hg38[m]
+tt_dmp_out$Gene_Illumina_anno <- manifest$UCSC_RefGene_Name[m]
+tt_dmp_out$Feature_anno       <- manifest$UCSC_RefGene_Group[m]
+tt_dmp_out$Island_anno        <- manifest$Relation_to_UCSC_CpG_Island[m]
+
+region_priority <- function(grp) {
+  g <- strsplit(ifelse(is.na(grp), "", grp), ";")[[1]]
+  if (any(grepl("TSS1500|TSS200|5'UTR|1stExon", g))) "promoter"
+  else if (any(grepl("Body|3'UTR|ExonBnd", g)))      "body"
+  else "intergenic"
+}
+tt_dmp_out$region <- vapply(tt_dmp_out$Feature_anno, region_priority, character(1))
+tt_dmp_out$isl <- dplyr::case_when(
+  is.na(tt_dmp_out$Island_anno) | tt_dmp_out$Island_anno == "" ~ "opensea",
+  tt_dmp_out$Island_anno == "Island"     ~ "island",
+  grepl("Shore", tt_dmp_out$Island_anno) ~ "shore",
+  grepl("Shelf", tt_dmp_out$Island_anno) ~ "shelf",
+  TRUE                                   ~ "opensea")
+
+fwrite(tt_dmp_out, file.path(params$output_dir, "DMP_patientVSsiblings_anno.csv"), row.names = TRUE)
+```
+
+# 4. RMRP allele dosage (Figure S5)
+
+CpGs: FDR-significant case–sibling DMPs (selected without reference to carrier status).
+
+## Figure S5A: PCA by allele dosage
+
+```{r dosage-pca, fig.width=3.46, fig.height=2.8}
+sig_probes <- rownames(tt_sib)[tt_sib$adj.P.Val < params$fdr_thr]
+dose_lv <- c("Non-carrier sibling (0)", "Carrier sibling (1)", "Patient (2)")
+
+m_sig <- m_mat_an[sig_probes, ]
+if (any(is.na(m_sig))) m_sig <- impute.knn(m_sig, rng.seed = params$seed)$data
+pca_d <- prcomp(t(m_sig), scale. = TRUE)
+ve_d  <- summary(pca_d)$importance[2, 1:2]
+
+dose_df <- data.frame(sample_ID = rownames(pca_d$x), PC1 = pca_d$x[, 1], PC2 = pca_d$x[, 2]) %>%
+  dplyr::left_join(pheno_an[, c("sample_ID", "rmrp_status", "kindred_number")], by = "sample_ID") %>%
+  dplyr::mutate(dosage = factor(dplyr::recode(rmrp_status, wt = dose_lv[1], carrier = dose_lv[2],
+                                              homozygous = dose_lv[3]), levels = dose_lv)) %>%
+  dplyr::filter(!is.na(dosage))
+print(table(dose_df$dosage))
+cat("Siblings without genotype (excluded):",
+    sum(pheno_an$Group == "healthy sibling" & is.na(pheno_an$rmrp_status)), "\n")
+
+# Carrier vs non-carrier siblings on PC1, kindred random intercept
+sib_d <- droplevels(dplyr::filter(dose_df, dosage != dose_lv[3]))
+fit_d <- nlme::lme(PC1 ~ dosage, random = ~ 1 | kindred_number, data = sib_d)
+dose_test <- as.data.frame(summary(fit_d)$tTable)[2, , drop = FALSE]
+print(dose_test)
+```
+
+## Figure S5B: carrier vs patient effect per CpG
+
+Per CpG: M ~ genotype (non-carrier reference) + sex + age + cell proportions, kindred random intercept.
+Ratio carrier/patient effect: 0 recessive, 0.5 additive, 1 dominant.
+
+```{r dosage-effects}
+covs <- c("Sex", "Age_at_sampling", cell_cols)
+dd <- pheno_an[, c("sample_ID", "rmrp_status", "kindred_number", covs)] %>%
+  dplyr::filter(!is.na(rmrp_status)) %>%
+  dplyr::mutate(geno = factor(rmrp_status, levels = c("wt", "carrier", "homozygous")))
+m_fix <- m_mat_an[sig_probes, dd$sample_ID, drop = FALSE]
+if (any(is.na(m_fix))) m_fix <- impute.knn(m_fix, rng.seed = params$seed)$data
+
+fml <- as.formula(paste("m ~ geno +", paste(covs, collapse = " + ")))
+dose_eff <- dplyr::bind_rows(lapply(rownames(m_fix), function(cg) {
+  dd$m <- m_fix[cg, ]
+  tt <- summary(nlme::lme(fml, random = ~ 1 | kindred_number, data = dd, na.action = na.omit))$tTable
+  data.frame(IlmnID = cg,
+             b_carrier = tt["genocarrier", "Value"],    p_carrier = tt["genocarrier", "p-value"],
+             b_patient = tt["genohomozygous", "Value"], p_patient = tt["genohomozygous", "p-value"])
+})) %>% dplyr::mutate(ratio = b_carrier / b_patient)
+
+set.seed(params$seed)
+boot_med  <- replicate(2000, median(sample(dose_eff$ratio, replace = TRUE)))
+slope_fit <- lm(b_carrier ~ 0 + b_patient, data = dose_eff)
+dose_summary <- data.frame(
+  n_cpg = nrow(dose_eff), n_samples = nrow(dd),
+  n_noncarrier = sum(dd$geno == "wt"), n_carrier = sum(dd$geno == "carrier"),
+  n_patient = sum(dd$geno == "homozygous"),
+  median_ratio = median(dose_eff$ratio),
+  ratio_lo = quantile(boot_med, 0.025), ratio_hi = quantile(boot_med, 0.975),
+  slope = coef(slope_fit)[[1]],
+  slope_lo = confint(slope_fit)[1, 1], slope_hi = confint(slope_fit)[1, 2],
+  n_carrier_p05 = sum(dose_eff$p_carrier < 0.05), row.names = NULL)
+print(dose_summary)
+write.csv(dose_eff, file.path(params$output_dir, "dosage_effects_signature_CpGs.csv"), row.names = FALSE)
+```
+
+## Genome-wide carrier vs non-carrier (siblings only)
+
+Sentrix_ID omitted (siblings-only model).
+
+```{r carrier-vs-noncarrier}
+ps <- pheno_an %>%
+  dplyr::filter(Group == "healthy sibling", rmrp_status %in% c("wt", "carrier")) %>%
+  dplyr::mutate(carrier = factor(rmrp_status, levels = c("wt", "carrier")))
+cat("Non-carrier:", sum(ps$carrier == "wt"), "| carrier:", sum(ps$carrier == "carrier"),
+    "| kindreds:", n_distinct(ps$kindred_number), "\n")
+
+m_ps   <- m_mat_an[, ps$sample_ID]
+des_ps <- model.matrix(~ carrier + Sex + Age_at_sampling + Bcell + CD4T + CD8T + Mono + NK,
+                       data = ps)
+blk    <- droplevels(ps$kindred_number)
+cor_ps <- limma::duplicateCorrelation(m_ps, des_ps, block = blk)
+fit_ps <- limma::eBayes(limma::lmFit(m_ps, des_ps, block = blk, correlation = cor_ps$consensus))
+tt_car <- limma::topTable(fit_ps, coef = "carriercarrier", number = Inf, adjust.method = "BH")
+tt_car$beta.difference <-
+  rowMeans(betas_an[rownames(tt_car), ps$sample_ID[ps$carrier == "carrier"], drop = FALSE]) -
+  rowMeans(betas_an[rownames(tt_car), ps$sample_ID[ps$carrier == "wt"],      drop = FALSE])
+
+lambda_car <- lambda_gc(tt_car$P.Value)
+car_counts <- c(fdr  = sum(tt_car$adj.P.Val < params$fdr_thr),
+                both = sum(tt_car$adj.P.Val < params$fdr_thr &
+                           abs(tt_car$beta.difference) >= params$dbeta_thr))
+cat(sprintf("Within-kindred correlation %.3f | lambda %.3f | DMPs: %d FDR, %d FDR + |dbeta|\n",
+            cor_ps$consensus, lambda_car, car_counts[["fdr"]], car_counts[["both"]]))
+fwrite(tt_car, file.path(params$output_dir, "DMP_carrierVSnoncarrier_siblings.csv"), row.names = TRUE)
+```
+
+# 5. Ranked enrichment (methylGSA, methylRRA)
+
+```{r methylgsa}
+cpg_pval <- setNames(tt_sib$P.Value, rownames(tt_sib))
+cpg_pval <- cpg_pval[!is.na(cpg_pval)]
+
+hallmark_list <- msigdbr(species = "Homo sapiens", category = "H") %>%
+  dplyr::distinct(gs_name, gene_symbol) %>% { split(.$gene_symbol, .$gs_name) }
+reactome_list <- msigdbr(species = "Homo sapiens", category = "C2", subcategory = "CP:REACTOME") %>%
+  dplyr::distinct(gs_name, gene_symbol) %>% { split(.$gene_symbol, .$gs_name) }
+
+set.seed(params$seed)
+mg <- list(GO       = run_mrra(cpg_pval, "GO",       gs.type = "GO"),
+           KEGG     = run_mrra(cpg_pval, "KEGG",     gs.type = "KEGG"),
+           Hallmark = run_mrra(cpg_pval, "Hallmark", gs.list = hallmark_list),
+           Reactome = run_mrra(cpg_pval, "Reactome", gs.list = reactome_list))
+for (nm in names(mg))
+  fwrite(mg[[nm]], file.path(params$output_dir, paste0("methylGSA_", nm, "_siblings.csv")))
+```
+
+# 6. Promoter-level DMA
+
+```{r promoter-dma}
+rnb.options(disk.dump.big.matrices = FALSE)
+extract_dir <- here::here(params$input_dir, "RnBeads_objects", "QC_Filter_mem")
+dir.create(extract_dir, recursive = TRUE, showWarnings = FALSE)
+unzip(here::here(params$input_dir, "RnBeads_objects", "QC_Filter.zip"),
+      exdir = extract_dir, overwrite = TRUE)
+rnb_set_filter <- load.rnb.set(extract_dir)
+
+meth_prom <- as.data.frame(meth(rnb_set_filter, type = "promoters", row.names = TRUE))
+all_ids   <- pheno(rnb_set_filter)$sample_ID
+meth_prom <- meth_prom[, match(pheno$sample_ID, all_ids)]
+colnames(meth_prom) <- pheno$sample_ID
+rm(rnb_set_filter); invisible(gc())
+unlink(extract_dir, recursive = TRUE)   # remove the unzipped copy
+
+meth_prom_an <- meth_prom[, pheno_an$sample_ID]
+m_mat_prom   <- as.matrix(beta2m(meth_prom_an))
+stopifnot(identical(colnames(m_mat_prom), pheno_an$sample_ID))
+
+corfit_prom <- limma::duplicateCorrelation(m_mat_prom, design_sib, block = pheno_an$kindred_number)
+fit_prom <- limma::eBayes(limma::lmFit(m_mat_prom, design_sib, block = pheno_an$kindred_number,
+                         correlation = corfit_prom$consensus))
+tt_prom  <- limma::topTable(fit_prom, coef = 2, number = Inf, adjust.method = "BH")
+tt_prom$beta.difference <-
+  rowMeans(meth_prom_an[rownames(tt_prom), pheno_an$Group == "patient"]) -
+  rowMeans(meth_prom_an[rownames(tt_prom), pheno_an$Group == "healthy sibling"])
+lambda_prom <- lambda_gc(tt_prom$P.Value)
+
+gene_map <- AnnotationDbi::select(org.Hs.eg.db, keys = rownames(tt_prom),
+                                  keytype = "ENSEMBL", columns = "SYMBOL")
+gene_map <- gene_map[!duplicated(gene_map$ENSEMBL), ]
+tt_prom$gene <- gene_map$SYMBOL[match(rownames(tt_prom), gene_map$ENSEMBL)]
+
+np_sib_fdr  <- sum(tt_prom$adj.P.Val < params$fdr_thr)
+np_sib_both <- sum(tt_prom$adj.P.Val < params$fdr_thr &
+                   abs(tt_prom$beta.difference) >= params$dbeta_thr)
+cat(sprintf("Promoters: within-kindred correlation %.4f | lambda %.3f | %d FDR, %d FDR + |dbeta|\n",
+            corfit_prom$consensus, lambda_prom, np_sib_fdr, np_sib_both))
+
+fwrite(tt_prom, file.path(params$output_dir, "DMProm_patientVSsiblings_anno.csv"), row.names = TRUE)
+```
+
+# 7. DMRs (DMRcate)
+
+Kindred is modelled as in the DMP analysis: `cpg.annotate` passes `block` and `correlation`
+to `limma::lmFit` (M-values for the statistics, β for the effect sizes).
+
+```{r dmr}
+manifest_dmr <- manifest[manifest$CHR != "" & !is.na(manifest$MAPINFO), ]
+cpg_ranges <- GRanges(
+  seqnames = paste0("chr", manifest_dmr$CHR),
+  ranges   = IRanges(start = as.numeric(manifest_dmr$MAPINFO), width = 1),
+  strand   = dplyr::case_when(manifest_dmr$Strand == "F" ~ "+",
+                              manifest_dmr$Strand == "R" ~ "-", TRUE ~ "*"))
+
+myannotation <- cpg.annotate(datatype = "array", object = m_mat_an, what = "M",
+                             arraytype = "EPICv1", analysis.type = "differential",
+                             design = design_sib, coef = 2,
+                             block = pheno_an$kindred_number, correlation = corfit$consensus)
+cat("CpGs significant (kindred-blocked FDR) entering DMRcate:", sum(myannotation@ranges$is.sig), "\n")
+dmrcoutput <- dmrcate(myannotation, lambda = 1000, C = 2)
+
+coords <- dmrcoutput@coord
+results.ranges <- GRanges(
+  seqnames = sub(":.*", "", coords),
+  ranges   = IRanges(start = as.numeric(sub(".*:(\\d+)-.*", "\\1", coords)),
+                     end   = as.numeric(sub(".*-(\\d+)", "\\1", coords))),
+  no.cpgs = dmrcoutput@no.cpgs, min_smoothed_fdr = dmrcoutput@min_smoothed_fdr,
+  Stouffer = dmrcoutput@Stouffer, HMFDR = dmrcoutput@HMFDR, Fisher = dmrcoutput@Fisher,
+  maxdiff = dmrcoutput@maxdiff, meandiff = dmrcoutput@meandiff)
+
+hits <- findOverlaps(results.ranges, cpg_ranges)
+dmr_genes <- tapply(manifest_dmr$UCSC_RefGene_Name[subjectHits(hits)], queryHits(hits),
+                    function(x) { g <- unique(unlist(strsplit(x, ";"))); paste(g[g != ""], collapse = "; ") })
+mcols(results.ranges)$overlapping_genes <- NA
+mcols(results.ranges)$overlapping_genes[as.integer(names(dmr_genes))] <- dmr_genes
+write.csv(as.data.frame(results.ranges),
+          file.path(params$output_dir, "DMR_results_annotated.csv"), row.names = FALSE)
+
+dmr_filtered <- as.data.frame(results.ranges) %>%
+  dplyr::filter(HMFDR < params$fdr_thr, no.cpgs >= 4, abs(meandiff) >= params$dbeta_thr) %>%
+  dplyr::arrange(HMFDR, dplyr::desc(abs(meandiff)))
+cat("DMRs (HMFDR <", params$fdr_thr, ", >= 4 CpGs, |mean dbeta| >=", params$dbeta_thr, "):",
+    nrow(dmr_filtered), "\n")
+```
+
+```{r liftover}
+chain_file <- file.path(params$input_dir, "hg19ToHg38.over.chain")
+if (!file.exists(chain_file)) stop("Missing ", chain_file, " (UCSC hg19ToHg38 liftOver chain)")
+chain   <- import.chain(chain_file)
+lifted  <- liftOver(results.ranges, chain)
+one_map <- elementNROWS(lifted) == 1
+results_hg38 <- cbind(as.data.frame(unlist(lifted[one_map])),
+                      as.data.frame(mcols(results.ranges)[one_map, , drop = FALSE]))
+cat("DMRs lifted to hg38:", nrow(results_hg38), "of", length(results.ranges), "\n")
+write.csv(results_hg38, file.path(params$output_dir, "DMR_CASESVSSIBLINGS_hg38.csv"),
+          row.names = FALSE)
+```
+
+# 8. Figure inputs
+
+```{r persist-figure-objects}
+saveRDS(list(
+  dmp_anno     = tt_dmp_out,
+  dmprom       = tt_prom,
+  tt_sib       = tt_sib,
+  lambdas      = c(cpg = lambda_sib, promoter = lambda_prom),
+  consensus    = corfit$consensus,
+  dmp_counts   = list(cpg_fdr = nsib_fdr, cpg_both = nsib_both,
+                      prom_fdr = np_sib_fdr, prom_both = np_sib_both),
+  dmr          = as.data.frame(results.ranges),
+  dmr_filtered = dmr_filtered,
+  n_patient    = sum(pheno_an$Group == "patient"),
+  n_sibling    = sum(pheno_an$Group == "healthy sibling"),
+  n_kindred    = n_distinct(pheno_an$kindred_number),
+  dosage_pca   = list(scores = dose_df, var_exp = ve_d, n_cpg = length(sig_probes),
+                      carrier_vs_noncarrier = dose_test,
+                      effects = dose_eff, summary = dose_summary),
+  carrier_genomewide = list(counts = car_counts, lambda = lambda_car,
+                            consensus = cor_ps$consensus),
+  params       = params[c("fdr_thr", "dbeta_thr", "seed")]),
+  file.path(params$objects_dir, "sib_figure_inputs.rds"))
+```
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```

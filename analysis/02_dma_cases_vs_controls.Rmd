@@ -1,0 +1,580 @@
+---
+title: "02 · Differential methylation: patients vs unrelated controls"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: show
+params:
+  input_dir:   "results"
+  output_dir:  "results/DMA_cases_controls"
+  objects_dir: "results/objects"
+  cellcomp:    "data/cell_type_estimates.csv"
+  clinical:    "data/clinical.xlsx"
+  manifest:    "data/infinium-methylationepic-v-1-0-b5-manifest-file.csv"
+  fdr_thr:     0.05
+  dbeta_thr:   0.02
+  seed:        123
+---
+
+```{r setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here::here())
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      dev = "ragg_png", dpi = 150, fig.width = 7.1, fig.height = 4.7,
+                      cache = FALSE)
+set.seed(params$seed)
+```
+
+Significant DMP / promoter: FDR < `fdr_thr` and |Δβ| ≥ `dbeta_thr`.
+Ranked enrichment (methylGSA, promoter GSEA) uses all tested units without thresholds.
+
+# 1. Environment
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(data.table)
+  library(dplyr)
+  library(tidyr)
+  library(stringr)
+  library(ggplot2)
+  library(patchwork)
+  library(limma)
+  library(lumi)
+  library(bacon)
+  library(missMethyl)
+  library(reactome.db)
+  library(msigdbr)
+  library(methylGSA)
+  library(clusterProfiler)
+  library(ReactomePA)
+  library(org.Hs.eg.db)
+  library(RnBeads)
+  library(DMRcate)
+  library(GenomicRanges)
+  library(rtracklayer)
+})
+source("R/plotting_helpers.R")
+ggplot2::theme_set(theme_pub())
+
+dir.create(params$output_dir,  recursive = TRUE, showWarnings = FALSE)
+dir.create(params$objects_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r local-helpers}
+top_all <- function(g) topGSA(g, n = nrow(g))
+
+lambda_gc <- function(p) median(qchisq(p, df = 1, lower.tail = FALSE), na.rm = TRUE) /
+                         qchisq(0.5, df = 1)
+
+add_reactome_terms <- function(res) {
+  res$TERM <- sapply(rownames(res), function(id) {
+    nm <- path_names[[id]]
+    if (is.null(nm)) id else gsub("^Homo sapiens: ", "", nm)
+  })
+  res
+}
+
+run_mrra <- function(pv, label, gs.type = NULL, gs.list = NULL) {
+  res <- if (is.null(gs.list))
+    methylRRA(cpg.pval = pv, method = "GSEA", array.type = "EPIC",
+              GS.type = gs.type, minsize = 10, maxsize = 500)
+  else
+    methylRRA(cpg.pval = pv, method = "GSEA", array.type = "EPIC",
+              GS.list = gs.list, minsize = 10, maxsize = 500)
+  cat(sprintf("  %-9s padj < 0.05: %d\n", label, sum(res$padj < 0.05, na.rm = TRUE)))
+  res
+}
+```
+
+# 2. Data
+
+```{r load-data}
+read_mat <- function(f) {
+  d <- fread(file.path(params$input_dir, f), data.table = FALSE)
+  rownames(d) <- d$V1; d$V1 <- NULL; d
+}
+m_values_fil <- read_mat("m_values_norm_filtered.csv")
+betas_fil    <- read_mat("betas_filter.csv")
+pheno        <- read.csv(file.path(params$input_dir, "pheno_filter.csv"), stringsAsFactors = FALSE)
+stopifnot(!any(duplicated(pheno$sample_ID)))
+
+m_values_fil <- m_values_fil[, pheno$sample_ID]
+betas_fil    <- betas_fil[,    pheno$sample_ID]
+```
+
+```{r subset-groups}
+pheno_an <- pheno %>%
+  dplyr::filter(Group %in% c("matched unrelated healthy control", "patient")) %>%
+  dplyr::mutate(Group = ifelse(Group == "patient", "patient", "control"))
+
+m_values_an <- m_values_fil[, pheno_an$sample_ID]
+betas_an    <- betas_fil[,    pheno_an$sample_ID]
+stopifnot(identical(colnames(m_values_an), pheno_an$sample_ID))
+print(table(pheno_an$Group))
+```
+
+```{r cell-composition}
+cell_cols <- c("Bcell", "CD4T", "CD8T", "Mono", "NK")   # Neu = reference
+cellcomp  <- read.csv(params$cellcomp, stringsAsFactors = FALSE)
+celltype_an <- cellcomp[match(pheno_an$sample_ID, cellcomp$Sample_Name), ]
+stopifnot(identical(celltype_an$Sample_Name, pheno_an$sample_ID))
+
+pheno_an <- pheno_an %>%
+  dplyr::mutate(Group = factor(Group, levels = c("control", "patient")),
+                Sex = factor(Sex), Sentrix_ID = factor(Sentrix_ID),
+                Age_at_sampling = as.numeric(Age_at_sampling)) %>%
+  cbind(celltype_an[, cell_cols])
+
+m_mat_an <- as.matrix(m_values_an)
+```
+
+# 3. CpG-level DMPs
+
+```{r analysis1-no-cells}
+design1 <- model.matrix(~ Group + Sex + Sentrix_ID + Age_at_sampling, data = pheno_an)
+fit1    <- limma::eBayes(limma::lmFit(m_mat_an, design1))
+tt1     <- limma::topTable(fit1, coef = 2, number = Inf, adjust.method = "BH")
+lambda1 <- lambda_gc(tt1$P.Value)
+```
+
+```{r analysis2-cells}
+design2 <- model.matrix(~ Group + Sex + Sentrix_ID + Age_at_sampling +
+                          Bcell + CD4T + CD8T + Mono + NK, data = pheno_an)
+fit2    <- limma::eBayes(limma::lmFit(m_mat_an, design2))
+tt2     <- limma::topTable(fit2, coef = 2, number = Inf, adjust.method = "BH")
+tt2$beta.difference <- rowMeans(betas_an[rownames(tt2), pheno_an$Group == "patient"]) -
+                       rowMeans(betas_an[rownames(tt2), pheno_an$Group == "control"])
+lambda2 <- lambda_gc(tt2$P.Value)
+
+fwrite(tt2, file.path(params$output_dir, "DMP_patientVScontrols_cellcomp.csv"), row.names = TRUE)
+rm(m_values_fil, betas_fil, m_values_an, betas_an, fit1); invisible(gc())   # free memory
+```
+
+```{r bacon}
+set.seed(params$seed)
+bc <- bacon::bacon(fit2$t[, 2])
+cat("BACON inflation:", round(bacon::inflation(bc), 3), "| bias:", round(bacon::bias(bc), 3), "\n")
+
+probe_order <- rownames(fit2$t)
+p_bc <- setNames(as.vector(bacon::pval(bc)),  probe_order)
+t_bc <- setNames(as.vector(bacon::tstat(bc)), probe_order)
+rm(fit2); invisible(gc())
+
+tt2_bacon <- tt2
+tt2_bacon$P.Value.bacon   <- p_bc[rownames(tt2_bacon)]
+tt2_bacon$adj.P.Val.bacon <- p.adjust(p_bc, "BH")[rownames(tt2_bacon)]
+tt2_bacon$t.bacon         <- t_bc[rownames(tt2_bacon)]
+lambda2_bacon <- lambda_gc(tt2_bacon$P.Value.bacon)
+
+count_dmp <- function(fdr, db) c(fdr  = sum(fdr < params$fdr_thr, na.rm = TRUE),
+                                 both = sum(fdr < params$fdr_thr & abs(db) >= params$dbeta_thr,
+                                            na.rm = TRUE))
+n2  <- count_dmp(tt2$adj.P.Val, tt2$beta.difference)
+n2b <- count_dmp(tt2_bacon$adj.P.Val.bacon, tt2_bacon$beta.difference)
+
+knitr::kable(data.frame(
+  model  = c("No cell adjustment", "Cell-adjusted", "Cell-adjusted + BACON"),
+  lambda = round(c(lambda1, lambda2, lambda2_bacon), 3),
+  DMP_FDR        = c(NA, n2["fdr"],  n2b["fdr"]),
+  DMP_FDR_dbeta  = c(NA, n2["both"], n2b["both"])))
+```
+
+## Sensitivity: related patients
+
+Ten patients come from three multi-patient kindreds. Their correlation is modelled with
+`duplicateCorrelation` (block = kindred; singletons and controls each form their own block),
+and the blocked t-statistics are BACON-calibrated as in the primary analysis. The consensus
+correlation is estimated on 50,000 randomly selected CpGs (to limit memory and run time) and
+applied to all CpGs.
+
+```{r related-patients}
+clin_k <- readxl::read_excel(params$clinical) %>% janitor::clean_names() %>%
+  dplyr::distinct(sample_id, .keep_all = TRUE)
+kin    <- as.character(clin_k$kindred_number[match(pheno_an$sample_ID, clin_k$sample_id)])
+solo   <- is.na(kin) | grepl("single", kin, ignore.case = TRUE) | pheno_an$Group == "control"
+block_cc <- ifelse(solo, paste0("solo_", pheno_an$sample_ID), paste0("kindred_", kin))
+n_rel  <- sum(block_cc %in% block_cc[duplicated(block_cc)])
+cat("Patients in multi-patient kindreds:", n_rel, "| kindreds:",
+    length(unique(block_cc[duplicated(block_cc)])), "\n")
+
+set.seed(params$seed)
+sub_cc    <- sample(nrow(m_mat_an), min(5e4, nrow(m_mat_an)))
+corfit_cc <- limma::duplicateCorrelation(m_mat_an[sub_cc, ], design2, block = block_cc)
+t_raw_blk <- limma::eBayes(limma::lmFit(m_mat_an, design2, block = block_cc,
+                                        correlation = corfit_cc$consensus))$t[, 2]
+invisible(gc())
+set.seed(params$seed)
+bc_blk  <- bacon::bacon(t_raw_blk)
+p_blk   <- setNames(as.vector(bacon::pval(bc_blk)),  rownames(m_mat_an))
+t_blk   <- setNames(as.vector(bacon::tstat(bc_blk)), rownames(m_mat_an))
+fdr_blk <- p.adjust(p_blk, "BH")
+
+db_all   <- setNames(tt2$beta.difference, rownames(tt2))[names(p_blk)]
+sig_main <- rownames(tt2_bacon)[tt2_bacon$adj.P.Val.bacon < params$fdr_thr &
+                                  abs(tt2_bacon$beta.difference) >= params$dbeta_thr]
+sig_blk  <- names(p_blk)[fdr_blk < params$fdr_thr & abs(db_all) >= params$dbeta_thr]
+
+related_sens <- data.frame(
+  consensus_correlation = round(corfit_cc$consensus, 4),
+  lambda_bacon          = round(lambda_gc(p_blk), 3),
+  DMP_FDR               = sum(fdr_blk < params$fdr_thr),
+  DMP_FDR_dbeta         = length(sig_blk),
+  shared_with_primary   = length(intersect(sig_blk, sig_main)),
+  pct_of_primary        = round(100 * length(intersect(sig_blk, sig_main)) / length(sig_main), 1),
+  rho_t_vs_primary      = round(cor(t_blk, t_bc[names(t_blk)], method = "spearman"), 4))
+knitr::kable(related_sens)
+write.csv(related_sens, file.path(params$output_dir, "sensitivity_related_patients.csv"), row.names = FALSE)
+rm(t_raw_blk, bc_blk); invisible(gc())
+```
+
+## Figure S2A–C
+
+```{r figS2-qq, fig.width=7.09, fig.height=2.6}
+p_qq <- (qq_pub(tt1$P.Value,             lambda1,       "Uncorrected",    "#C0504D") +
+         qq_pub(tt2$P.Value,             lambda2,       "Cell-corrected", "#F59E0B") +
+         qq_pub(tt2_bacon$P.Value.bacon, lambda2_bacon, "+ BACON",        "#2E86AB")) +
+  plot_layout(nrow = 1) &
+  coord_cartesian(xlim = c(0, 6.5), ylim = c(0, 25), clip = "off") &
+  scale_x_continuous(expand = expansion(mult = c(0.02, 0.06))) &
+  theme(plot.margin = margin(4, 10, 4, 4), plot.title = element_text(size = 8))
+print(p_qq)
+save_pub(p_qq, file.path(params$output_dir, "FigS2A-C_QQ_casecontrol.pdf"),
+         width = 180, height = 65)
+```
+
+## Annotation (Table S3)
+
+```{r annotate-dmp}
+manifest <- fread(params$manifest, skip = 7, data.table = FALSE)
+
+tt_dmp_out <- tt2_bacon
+sig_fdr <- tt_dmp_out$adj.P.Val.bacon < params$fdr_thr
+tt_dmp_out$diff_bacon <- factor(ifelse(sig_fdr & tt_dmp_out$beta.difference > 0, "Hyper",
+                                ifelse(sig_fdr & tt_dmp_out$beta.difference < 0, "Hypo", "No")),
+                                levels = c("Hyper", "Hypo", "No"))
+tt_dmp_out$IlmnID <- rownames(tt_dmp_out)
+tt_dmp_out$is_sig <- sig_fdr & abs(tt_dmp_out$beta.difference) >= params$dbeta_thr
+
+m <- match(rownames(tt_dmp_out), manifest$IlmnID)
+tt_dmp_out$Chromosome         <- manifest$CHR_hg38[m]
+tt_dmp_out$Position           <- manifest$Start_hg38[m]
+tt_dmp_out$Gene_Illumina_anno <- manifest$UCSC_RefGene_Name[m]
+tt_dmp_out$Feature_anno       <- manifest$UCSC_RefGene_Group[m]
+tt_dmp_out$Island_anno        <- manifest$Relation_to_UCSC_CpG_Island[m]
+
+grp1 <- sub(";.*", "", tt_dmp_out$Feature_anno)
+tt_dmp_out$region <- ifelse(grepl("TSS1500|TSS200|5'UTR|1stExon", grp1), "promoter",
+                     ifelse(grepl("Body|3'UTR|ExonBnd", grp1),          "body",
+                     ifelse(grp1 == "" | is.na(grp1),                   "intergenic", "other")))
+tt_dmp_out$isl <- dplyr::case_when(
+  is.na(tt_dmp_out$Island_anno) | tt_dmp_out$Island_anno == "" ~ "opensea",
+  tt_dmp_out$Island_anno == "Island"         ~ "island",
+  grepl("Shore", tt_dmp_out$Island_anno)     ~ "shore",
+  grepl("Shelf", tt_dmp_out$Island_anno)     ~ "shelf",
+  TRUE                                       ~ "opensea")
+
+fwrite(tt_dmp_out, file.path(params$output_dir, "DMP_patientVScontrols_BACON_anno.csv"),
+       row.names = TRUE)
+```
+
+# 4. CpG-level enrichment
+
+## Over-representation (missMethyl)
+
+```{r ora}
+sig_cpg <- rownames(tt_dmp_out)[tt_dmp_out$is_sig]
+all_cpg <- rownames(tt2)
+cat("Significant CpGs:", length(sig_cpg), "| background:", length(all_cpg), "\n")
+
+go_ora   <- top_all(gometh(sig.cpg = sig_cpg, all.cpg = all_cpg,
+                          collection = "GO",   array.type = "EPIC"))
+kegg_ora <- top_all(gometh(sig.cpg = sig_cpg, all.cpg = all_cpg,
+                           collection = "KEGG", array.type = "EPIC"))
+
+reactome_sets <- as.list(reactomePATHID2EXTID)
+path_names    <- as.list(reactomePATHID2NAME)
+react_ora <- add_reactome_terms(as.data.frame(top_all(
+  gsameth(sig.cpg = sig_cpg, all.cpg = all_cpg,
+          collection = reactome_sets, array.type = "EPIC"))))
+
+hallmark_df   <- msigdbr(species = "Homo sapiens", category = "H")
+hallmark_sets <- lapply(split(hallmark_df$entrez_gene, hallmark_df$gs_name), unique)
+hall_ora <- as.data.frame(top_all(
+  gsameth(sig.cpg = sig_cpg, all.cpg = all_cpg,
+          collection = hallmark_sets, array.type = "EPIC")))
+hall_ora$TERM <- gsub("_", " ", sub("^HALLMARK_", "", rownames(hall_ora)))
+
+ora <- list(GO_BPMF = go_ora, KEGG = kegg_ora, Reactome = react_ora, Hallmark = hall_ora)
+for (nm in names(ora)) {
+  cat(sprintf("%-9s FDR < 0.05: %d\n", nm, sum(ora[[nm]]$FDR < 0.05)))
+  fwrite(ora[[nm]], file.path(params$output_dir, paste0("ORA_", nm, "_BACON.csv")), row.names = TRUE)
+}
+```
+
+## Ranked enrichment (methylGSA, methylRRA)
+
+```{r methylgsa}
+cpg_pval_cc <- setNames(tt2_bacon$P.Value.bacon, rownames(tt2_bacon))
+cpg_pval_cc <- cpg_pval_cc[!is.na(cpg_pval_cc)]
+
+hallmark_list <- msigdbr(species = "Homo sapiens", category = "H") %>%
+  dplyr::distinct(gs_name, gene_symbol) %>% { split(.$gene_symbol, .$gs_name) }
+reactome_list <- msigdbr(species = "Homo sapiens", category = "C2", subcategory = "CP:REACTOME") %>%
+  dplyr::distinct(gs_name, gene_symbol) %>% { split(.$gene_symbol, .$gs_name) }
+
+set.seed(params$seed)
+mg <- list(GO       = run_mrra(cpg_pval_cc, "GO",       gs.type = "GO"),
+           KEGG     = run_mrra(cpg_pval_cc, "KEGG",     gs.type = "KEGG"),
+           Hallmark = run_mrra(cpg_pval_cc, "Hallmark", gs.list = hallmark_list),
+           Reactome = run_mrra(cpg_pval_cc, "Reactome", gs.list = reactome_list))
+for (nm in names(mg))
+  fwrite(mg[[nm]], file.path(params$output_dir, paste0("methylGSA_", nm, "_casecontrol.csv")))
+```
+
+# 5. Promoter-level analysis
+
+```{r load-rnbset-filter}
+rnb.options(disk.dump.big.matrices = FALSE)
+extract_dir <- here::here(params$input_dir, "RnBeads_objects", "QC_Filter_mem")
+dir.create(extract_dir, recursive = TRUE, showWarnings = FALSE)
+unzip(here::here(params$input_dir, "RnBeads_objects", "QC_Filter.zip"),
+      exdir = extract_dir, overwrite = TRUE)
+rnb_set_filter <- load.rnb.set(extract_dir)
+
+meth_prom <- as.data.frame(meth(rnb_set_filter, type = "promoters", row.names = TRUE))
+all_ids   <- pheno(rnb_set_filter)$sample_ID
+meth_prom <- meth_prom[, match(pheno$sample_ID, all_ids)]
+colnames(meth_prom) <- pheno$sample_ID
+rm(rnb_set_filter); invisible(gc())
+unlink(extract_dir, recursive = TRUE)   # remove the unzipped copy
+
+meth_prom_an     <- meth_prom[, pheno_an$sample_ID]
+m_values_prom_an <- beta2m(meth_prom_an)
+stopifnot(identical(colnames(m_values_prom_an), pheno_an$sample_ID))
+cat("Promoters:", nrow(meth_prom_an), "\n")
+```
+
+```{r promoter-dma}
+fit_prom <- limma::eBayes(limma::lmFit(as.matrix(m_values_prom_an), design2))
+tt_prom  <- limma::topTable(fit_prom, coef = 2, number = Inf, adjust.method = "BH")
+tt_prom$beta.difference <- rowMeans(meth_prom_an[rownames(tt_prom), pheno_an$Group == "patient"]) -
+                           rowMeans(meth_prom_an[rownames(tt_prom), pheno_an$Group == "control"])
+lambda_prom <- lambda_gc(tt_prom$P.Value)
+
+set.seed(params$seed)
+bc_prom <- bacon::bacon(fit_prom$t[, 2])
+order_prom <- rownames(fit_prom$t)
+pp_bc <- setNames(as.vector(bacon::pval(bc_prom)),  order_prom)
+tp_bc <- setNames(as.vector(bacon::tstat(bc_prom)), order_prom)
+
+tt_prom_bacon <- tt_prom
+tt_prom_bacon$P.Value.bacon   <- pp_bc[rownames(tt_prom_bacon)]
+tt_prom_bacon$adj.P.Val.bacon <- p.adjust(pp_bc, "BH")[rownames(tt_prom_bacon)]
+tt_prom_bacon$t.bacon         <- tp_bc[rownames(tt_prom_bacon)]
+lambda_prom_bacon <- lambda_gc(tt_prom_bacon$P.Value.bacon)
+
+gene_map <- AnnotationDbi::select(org.Hs.eg.db, keys = rownames(tt_prom_bacon),
+                                  keytype = "ENSEMBL", columns = "SYMBOL")
+gene_map <- gene_map[!duplicated(gene_map$ENSEMBL), ]
+tt_prom_bacon$gene <- gene_map$SYMBOL[match(rownames(tt_prom_bacon), gene_map$ENSEMBL)]
+
+np  <- count_dmp(tt_prom$adj.P.Val, tt_prom$beta.difference)
+npb <- count_dmp(tt_prom_bacon$adj.P.Val.bacon, tt_prom_bacon$beta.difference)
+cat(sprintf("Promoter lambda %.3f -> %.3f (BACON) | significant (BACON): %d FDR, %d FDR + |dbeta|\n",
+            lambda_prom, lambda_prom_bacon, npb["fdr"], npb["both"]))
+
+fwrite(tt_prom_bacon, file.path(params$output_dir, "DMProm_patientVScontrols_BACON_anno.csv"),
+       row.names = TRUE)
+```
+
+## Promoter GSEA (Table S7)
+
+Ranked by BACON t-statistic.
+
+```{r promoter-gsea}
+gl_ens <- sort(setNames(tt_prom_bacon$t.bacon, rownames(tt_prom_bacon)), decreasing = TRUE)
+
+ids <- bitr(names(gl_ens), fromType = "ENSEMBL", toType = "ENTREZID", OrgDb = org.Hs.eg.db)
+ids$t <- gl_ens[match(ids$ENSEMBL, names(gl_ens))]
+ids <- ids %>% dplyr::filter(!is.na(ENTREZID), !is.na(t)) %>%
+  dplyr::group_by(ENTREZID) %>% dplyr::slice_max(abs(t), n = 1, with_ties = FALSE) %>%
+  dplyr::ungroup()
+gl_entrez <- sort(setNames(ids$t, ids$ENTREZID), decreasing = TRUE)
+
+set.seed(params$seed)
+gsea_args <- list(minGSSize = 10, maxGSSize = 500, pvalueCutoff = 1, pAdjustMethod = "BH")
+hallmark_t2g <- hallmark_df %>% dplyr::transmute(gs_name, entrez_gene = as.character(entrez_gene))
+
+prom_gsea <- list(
+  GO       = do.call(gseGO,      c(list(geneList = gl_ens, ont = "ALL", keyType = "ENSEMBL",
+                                        OrgDb = org.Hs.eg.db, verbose = FALSE), gsea_args)),
+  KEGG     = do.call(gseKEGG,    c(list(geneList = gl_entrez, organism = "hsa",
+                                        keyType = "ncbi-geneid"), gsea_args)),
+  Hallmark = do.call(GSEA,       c(list(geneList = gl_entrez, TERM2GENE = hallmark_t2g,
+                                        verbose = FALSE), gsea_args)),
+  Reactome = do.call(gsePathway, c(list(geneList = gl_entrez, organism = "human",
+                                        verbose = FALSE), gsea_args)))
+
+for (nm in names(prom_gsea)) {
+  res <- as.data.frame(prom_gsea[[nm]]@result)
+  if (nm == "GO") res <- dplyr::filter(res, ONTOLOGY %in% c("BP", "MF"))
+  cat(sprintf("%-9s padj < 0.05: %d\n", nm, sum(res$p.adjust < 0.05)))
+  fwrite(res, file.path(params$output_dir, paste0("GSEA_", nm, "_promoters_BACON.csv")),
+         row.names = TRUE)
+}
+```
+
+# 6. DMRs (DMRcate)
+
+Per-CpG statistics: BACON-calibrated t and FDR from the cell-adjusted model.
+
+```{r dmr}
+manifest_dmr <- manifest[manifest$CHR != "" & !is.na(manifest$MAPINFO), ]
+cpg_ranges <- GRanges(
+  seqnames = paste0("chr", manifest_dmr$CHR),
+  ranges   = IRanges(start = as.numeric(manifest_dmr$MAPINFO), width = 1),
+  strand   = dplyr::case_when(manifest_dmr$Strand == "F" ~ "+",
+                              manifest_dmr$Strand == "R" ~ "-", TRUE ~ "*"))
+
+myannotation <- cpg.annotate(datatype = "array", object = m_mat_an, what = "M",
+                             arraytype = "EPICv1", analysis.type = "differential",
+                             design = design2, coef = 2)
+
+# Replace the per-CpG statistics with the BACON-calibrated ones
+r <- myannotation@ranges
+stopifnot(all(c("stat", "rawpval", "ind.fdr", "is.sig") %in% names(mcols(r))))
+
+# Map DMRcate's CpGs to probe IDs: by name if available, otherwise by hg19 position
+id <- names(r)
+if (is.null(id) || mean(id %in% names(t_bc)) < 0.99) {
+  key_m <- paste0("chr", manifest_dmr$CHR, ":", manifest_dmr$MAPINFO)
+  key_r <- paste0(as.character(seqnames(r)), ":", start(r))
+  id    <- manifest_dmr$IlmnID[match(key_r, key_m)]
+}
+cat(sprintf("DMRcate CpGs: %d | matched to limma probes: %d (%.2f%%)\n",
+            length(r), sum(id %in% names(t_bc)), 100 * mean(id %in% names(t_bc))))
+stopifnot(mean(id %in% names(t_bc)) > 0.99, !anyDuplicated(id[!is.na(id)]))
+keep <- id %in% names(t_bc)
+r <- r[keep]; id <- id[keep]
+
+fdr_bc    <- p.adjust(p_bc, "BH")
+r$stat    <- unname(t_bc[id])
+r$rawpval <- unname(p_bc[id])     # region P values (Stouffer, HMFDR, Fisher) use this column
+r$ind.fdr <- unname(fdr_bc[id])
+r$is.sig  <- r$ind.fdr < params$fdr_thr
+myannotation@ranges <- r
+cat("CpGs significant (BACON FDR) entering DMRcate:", sum(r$is.sig), "\n")
+
+dmrcoutput <- dmrcate(myannotation, lambda = 1000, C = 2)
+
+coords <- dmrcoutput@coord
+results.ranges <- GRanges(
+  seqnames = sub(":.*", "", coords),
+  ranges   = IRanges(start = as.numeric(sub(".*:(\\d+)-.*", "\\1", coords)),
+                     end   = as.numeric(sub(".*-(\\d+)", "\\1", coords))),
+  no.cpgs = dmrcoutput@no.cpgs, min_smoothed_fdr = dmrcoutput@min_smoothed_fdr,
+  Stouffer = dmrcoutput@Stouffer, HMFDR = dmrcoutput@HMFDR, Fisher = dmrcoutput@Fisher,
+  maxdiff = dmrcoutput@maxdiff, meandiff = dmrcoutput@meandiff)
+
+hits <- findOverlaps(results.ranges, cpg_ranges)
+dmr_genes <- tapply(manifest_dmr$UCSC_RefGene_Name[subjectHits(hits)], queryHits(hits),
+                    function(x) { g <- unique(unlist(strsplit(x, ";"))); paste(g[g != ""], collapse = "; ") })
+mcols(results.ranges)$overlapping_genes <- NA
+mcols(results.ranges)$overlapping_genes[as.integer(names(dmr_genes))] <- dmr_genes
+
+write.csv(as.data.frame(results.ranges),
+          file.path(params$output_dir, "DMR_results_annotated.csv"), row.names = FALSE)
+
+dmr_filtered <- as.data.frame(results.ranges) %>%
+  dplyr::filter(HMFDR < params$fdr_thr, no.cpgs >= 4, abs(meandiff) >= params$dbeta_thr) %>%
+  dplyr::arrange(HMFDR, dplyr::desc(abs(meandiff)))
+cat("DMRs (HMFDR <", params$fdr_thr, ", >= 4 CpGs, |mean dbeta| >=", params$dbeta_thr, "):",
+    nrow(dmr_filtered), "\n")
+```
+
+```{r liftover}
+chain_file <- file.path(params$input_dir, "hg19ToHg38.over.chain")
+if (!file.exists(chain_file)) stop("Missing ", chain_file, " (UCSC hg19ToHg38 liftOver chain)")
+chain   <- import.chain(chain_file)
+lifted  <- liftOver(results.ranges, chain)
+one_map <- elementNROWS(lifted) == 1
+results_hg38 <- base::cbind(as.data.frame(unlist(lifted[one_map])),
+                            as.data.frame(mcols(results.ranges)[one_map, , drop = FALSE]))
+cat("DMRs lifted to hg38:", nrow(results_hg38), "of", length(results.ranges), "\n")
+write.csv(results_hg38, file.path(params$output_dir, "DMR_CASESVSCONTROLS_hg38.csv"),
+          row.names = FALSE)
+```
+
+```{r dmr-enrichment}
+dmr_enr <- list(
+  GO       = top_all(goregion(regions = results.ranges, all.cpg = all_cpg,
+                              collection = "GO",   array.type = "EPIC")),
+  KEGG     = top_all(goregion(regions = results.ranges, all.cpg = all_cpg,
+                              collection = "KEGG", array.type = "EPIC")),
+  Reactome = add_reactome_terms(as.data.frame(top_all(
+               gsaregion(regions = results.ranges, all.cpg = all_cpg,
+                         collection = reactome_sets, array.type = "EPIC")))),
+  Hallmark = as.data.frame(top_all(
+               gsaregion(regions = results.ranges, all.cpg = all_cpg,
+                         collection = hallmark_sets, array.type = "EPIC"))))
+for (nm in names(dmr_enr)) {
+  cat(sprintf("DMR %-9s FDR < 0.05: %d\n", nm, sum(dmr_enr[[nm]]$FDR < 0.05)))
+  fwrite(dmr_enr[[nm]], file.path(params$output_dir, paste0("DMR_", nm, "_enrichment.csv")),
+         row.names = TRUE)
+}
+```
+
+# 7. eFORGE input
+
+Probe-ID lists only. Upload sets: top 1,000 per direction by BACON FDR.
+
+```{r eforge-export}
+write_ids <- function(ids, file) {
+  ids <- unique(ids[!is.na(ids) & ids != ""])
+  fwrite(data.table(probe = ids), file.path(params$output_dir, file),
+         col.names = FALSE, quote = FALSE)
+  length(ids)
+}
+top_ids <- function(d, n = 1000) d %>% dplyr::arrange(adj.P.Val.bacon) %>%
+  utils::head(n) %>% dplyr::pull(IlmnID)
+
+sig_hyper <- dplyr::filter(tt_dmp_out, is_sig, beta.difference > 0)
+sig_hypo  <- dplyr::filter(tt_dmp_out, is_sig, beta.difference < 0)
+
+knitr::kable(data.frame(
+  set = c("hyper", "hypo", "hyper_top1000", "hypo_top1000", "background"),
+  n   = c(write_ids(sig_hyper$IlmnID, "eFORGE_hyper_FULL.txt"),
+          write_ids(sig_hypo$IlmnID,  "eFORGE_hypo_FULL.txt"),
+          write_ids(top_ids(sig_hyper), "eFORGE_hyper_top1000.txt"),
+          write_ids(top_ids(sig_hypo),  "eFORGE_hypo_top1000.txt"),
+          write_ids(tt_dmp_out$IlmnID,  "eFORGE_background_tested_probes.txt"))))
+```
+
+# 8. Figure inputs
+
+```{r persist-figure-objects}
+saveRDS(list(
+  dmp_bacon_anno = tt_dmp_out,
+  dmprom_bacon   = tt_prom_bacon,
+  tt_raw         = tt1,
+  tt_cells       = tt2,
+  tt_bacon       = tt2_bacon,
+  lambdas        = c(uncorrected = lambda1, cells = lambda2, bacon = lambda2_bacon,
+                     promoter = lambda_prom, promoter_bacon = lambda_prom_bacon),
+  dmp_counts     = list(a2_fdr = n2[["fdr"]],  a2_both = n2[["both"]],
+                        a2b_fdr = n2b[["fdr"]], a2b_both = n2b[["both"]],
+                        prom_fdr = np[["fdr"]], prom_both = np[["both"]],
+                        prom_bacon_fdr = npb[["fdr"]], prom_bacon_both = npb[["both"]]),
+  dmr            = as.data.frame(results.ranges),
+  n_patient      = sum(pheno_an$Group == "patient"),
+  n_control      = sum(pheno_an$Group == "control"),
+  params         = params[c("fdr_thr", "dbeta_thr", "seed")]),
+  file.path(params$objects_dir, "cc_figure_inputs.rds"))
+```
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```
